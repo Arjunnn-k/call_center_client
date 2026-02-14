@@ -1,0 +1,11 @@
+sip:
+  enabled: true
+  listen_address: 0.0.0.0:5060
+  external_address: 223.190.83.119
+  trunks:
+    - name: asterisk_trunk
+      username: "49000"
+      password: "Wan!#1234549000"
+      server: "110.227.250.148:3300"
+      transport: udp
+      register: true

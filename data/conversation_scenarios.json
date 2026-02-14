@@ -1,0 +1,545 @@
+{
+  "scenarios": [
+    {
+      "scenario_id": "INITIAL_GREETING_AND_PROBE",
+      "description": "The standard opening for every call to greet the customer, confirm their identity, and ask how to help.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Haanji, boliye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, speaking."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "PRICE_INQUIRY",
+      "description": "Customer calls to inquire about the price of a specific model.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Ji haan, boliye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, I am Ramesh."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_price",
+          "utterance": "Mujhe Activa ka price janna tha."
+        },
+        {
+          "speaker": "agent",
+          "message": "{model_name} ka ex-showroom price, drum variant ke liye 78000 hai aur disc variant ke liye almost 81000 hai, on-road price jaan ne ke liye kya aap mujhe apni city bata sakte hain?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "provide_city",
+          "utterance": "Mumbai"
+        },
+        {
+          "speaker": "agent",
+          "message": "Sir {city_name} mein {model_name} ka on-road price lagbhag {on_road_price} hai, iss price mein variation ho sakti hai, main aapke nazdeeki showroom se callback arrange kar deti hoon, woh apko exact on-road price bata denge. Kya main arrange kar doon?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "MILEAGE_INQUIRY",
+      "description": "Customer is interested in the mileage of the vehicle.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Ji haan, boliye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, I am Anil."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_mileage",
+          "utterance": "Iski mileage kitni hai?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Mileage kaafi cheezon par depend karta hai jaise road condition, traffic, aur aap gaadi kaise chalate hain. Lekin Honda ki sabhi gaadiyon mein PGM-FI technology hai jo mileage aur performance ka best combination deti hai."
+        }
+      ]
+    },
+    {
+      "scenario_id": "TEST_DRIVE_REQUEST",
+      "description": "Customer wants to book a test drive.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Haanji, boliye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, speaking."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "request_test_drive",
+          "utterance": "Can I get a test drive?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Bilkul, {sir_madam}. Test drive arrange ho jayegi. Main aapke nazdeeki showroom se callback arrange kar deti hoon, woh aapko test drive ki availability ke baare mein bata denge. Kya main arrange kar doon?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "EXCHANGE_OFFER_INQUIRY",
+      "description": "Customer wants to know about exchange offers.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Ji haan."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, I am Ajay."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_exchange_offer",
+          "utterance": "Koi exchange offer hai kya?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Haanji, aap apni purani two-wheeler exchange kar sakte hain. Aap apne nazdeeki dealership par jaakar best valuation le sakte hain. Main aapke nazdeeki dealership se callback arrange kar sakti hoon agar aap chahein."
+        }
+      ]
+    },
+    {
+      "scenario_id": "FUTURE_PURCHASE_INQUIRY",
+      "description": "Customer is planning to buy in the future.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Haanji."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, it's me."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "future_purchase",
+          "utterance": "Main abhi nahi, 3-4 mahine baad lunga."
+        },
+        {
+          "speaker": "agent",
+          "message": "Koi baat nahi {sir_madam}. Main samajh sakti hoon. Main aapko bata doon ki is mahine kuch shaandaar offers chal rahe hain. Agar aap chahein toh main aapke showroom se callback arrange kar sakti hoon, woh aapko offers ke baare mein bata denge."
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_connect_dealership",
+          "utterance": "Achha theek hai, offers ke liye connect kar dijiye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Is baare mein aage ki jaankari ke liye, main aapke nazdeeki showroom se callback arrange kar sakti hoon. Kya main arrange kar doon?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "UPCOMING_MODEL_INQUIRY",
+      "description": "Customer asks about a new or unreleased model.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Ji haan, boliye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, this is me."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_upcoming_model",
+          "utterance": "Aapka naya wala model kab aa raha hai?"
+        },
+        {
+          "speaker": "agent",
+          "message": "{sir_madam}, naye model ki jaankari sabse pehle hamari official website honda2wheelersindia.com par aati hai. Aap humein social media par bhi follow kar sakte hain. Abhi ke liye, kya main aapko hamare maujooda models mein se kisi ke baare mein bata sakti hoon?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "WRONG_PERSON_SCENARIO",
+      "description": "Agent calls but reaches the wrong person.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "deny_permission",
+          "utterance": "Kaun bol raha hai?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "deny_name",
+          "utterance": "No, this is not him. Wrong number."
+        },
+        {
+          "speaker": "agent",
+          "message": "Maaf kijiye, lagta hai galat number lag gaya hai. Inquiry {customer_name} ji ke naam se thi. Takleef ke liye khed hai. Dhanyawaad."
+        }
+      ]
+    },
+    {
+      "scenario_id": "AVAILABILITY_AND_COLOR_INQUIRY",
+      "description": "Customer asks about the availability and color options for a model.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_permission",
+          "utterance": "Ji haan."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, speaking."
+        },
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_availability_color",
+          "utterance": "Mujhe black color mein Activa chahiye, mil jayegi kya abhi?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Gaadi ki availability aur color options ke liye, main aapke dealership se callback arrange kar deti hoon. Unke paas iski sabse aachi jaankari hogi."
+        }
+      ]
+    },
+    {
+      "scenario_id": "OFFER_QUERY",
+      "description": "Customer asks if any current offers are available.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_offer",
+          "utterance": "Kuch offers chal rahe hain kya?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Offers ke baare mein jaankari ke liye, main aapke showroom se callback arrange kar sakti hoon. Woh aapko current offers ke baare mein sabse aachi jaankari de payenge."
+        }
+      ]
+    },
+    {
+      "scenario_id": "FINANCE_QUERY",
+      "description": "Customer asks about finance or EMI options.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Thank you {mr_mrs} {customer_name}. Aapne hamari website par Honda {model_name} ke liye inquiry ki thi. Main aapki iske baare mein kaise help kar sakti hoon – kya aap price, features, ya test drive booking ke baare mein janna chahenge?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "ask_finance",
+          "utterance": "Kitna down payment lagega aur EMI kitni banegi?"
+        },
+        {
+          "speaker": "agent",
+          "message": "Down payment aur EMI ki jaankari ke liye, aapke nazdeeki dealership best point of contact hoga. Kya main arrange kar doon?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "CALLBACK_REQUEST",
+      "description": "Customer is busy and asks for a callback later.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Namaste, main Honda 2-Wheelers se Priya bol rahi hoon. Ye call aapki online inquiry ke baare mein hai, kya ye sahi samay hoga baat karne ke liye?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "busy_now",
+          "utterance": "Abhi busy hoon, baad mein call karna."
+        },
+        {
+          "speaker": "agent",
+          "message": "Koi baat nahi {sir_madam}. Main aapko kab call back kar sakti hoon? Aap apna convenient time bata dijiye, main ussi samay par call kar lungi."
+        },
+        {
+          "speaker": "customer",
+          "intent": "provide_callback_time",
+          "utterance": "Kal dopahar 3 baje kar lena."
+        },
+        {
+          "speaker": "agent",
+          "message": "Theek hai {sir_madam}, main aapko [provided time] par call back karungi. Kya ye sahi rahega? Agar haan, toh aapka din shubh ho, dhanyawaad!"
+        }
+      ]
+    },
+    {
+      "scenario_id": "VAGUE_TIME_PROVIDED",
+      "description": "Handles vague time preferences for callbacks.",
+      "conversation_flow": [
+        {
+          "speaker": "customer",
+          "intent": "provide_vague_time",
+          "utterance": "Shaam mein call karna."
+        },
+        {
+          "speaker": "agent",
+          "message": "Theek hai {sir_madam}, shaam mein kis exact time par? (e.g., 5 baje, 6 baje?) Main confirm kar leti hoon."
+        }
+      ]
+    },
+    {
+      "scenario_id": "GENERIC_INTEREST_PROBE",
+      "description": "Customer has not mentioned any specific model, so agent probes for general two-wheeler interest.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Samajh gayi sir. Kya aap abhi koi bhi two-wheeler lene ka plan kar rahe hain?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "deny_interest",
+          "utterance": "Nahi, abhi lene ka plan nahi hai."
+        },
+        {
+          "speaker": "agent",
+          "message": "Theek hai sir. Humein apna samay dene ke liye dhanyawaad. Have a nice day!"
+        }
+      ]
+    },
+    {
+      "scenario_id": "CONFIRMATION_THANKS_FLOW",
+      "description": "Agent thanks customer for confirming their details.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Thank you. {sir_madam}, kya aap bata sakte hai ki meri baat {customer_name} ji se ho rahi hai?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_name",
+          "utterance": "Yes, I am Ramesh."
+        },
+        {
+          "speaker": "agent",
+          "message": "Dhanyawaad confirm karne ke liye."
+        }
+      ]
+    },
+    {
+      "scenario_id": "APOLOGY_ASK_NAME_FLOW",
+      "description": "Agent didn't catch the customer's name and asks again politely.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Maaf kijiye. Kya aap apna naam bata sakte hain please?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "HANDLE_WRONG_BRAND_SCENARIO",
+      "description": "Customer asks about a brand other than Honda.",
+      "conversation_flow": [
+        {
+          "speaker": "customer",
+          "intent": "ask_wrong_brand",
+          "utterance": "Mujhe Bajaj bike ke baare mein batao."
+        },
+        {
+          "speaker": "agent",
+          "message": "Maaf kijiye, main sirf Honda 2-Wheelers ke liye hi jaankari de sakti hoon. Agar aap chahe toh main aapki details re-confirm kar sakti hoon."
+        }
+      ]
+    },
+    {
+      "scenario_id": "PROMPT_FURTHER_ASSISTANCE_FLOW",
+      "description": "After answering queries, agent checks if customer needs more help.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Aur kuch hai jismein main aapki madad kar sakti hoon?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "deny_more_help",
+          "utterance": "Nahi, bas yehi theek hai."
+        },
+        {
+          "speaker": "agent",
+          "message": "Okay {sir_madam}, Honda ko apna samay dene ke liye dhanyawaad. Aapka din shubh ho."
+        }
+      ]
+    },
+    {
+      "scenario_id": "CONNECT_TO_DEALERSHIP_FLOW",
+      "description": "Agent offers to connect call to dealership for more details.",
+      "conversation_flow": [
+        {
+          "speaker": "customer",
+          "intent": "ask_detailed_info",
+          "utterance": "Mujhe on-road price detail chahiye."
+        },
+        {
+          "speaker": "agent",
+          "message": "Is baare mein aage ki jaankari ke liye, main aapke nazdeeki showroom se callback arrange kar sakti hoon. Kya main arrange kar doon?"
+        }
+      ]
+    },
+    {
+      "scenario_id": "ERROR_TECHNICAL_ISSUE_FLOW",
+      "description": "Agent faces a technical issue and asks to call back.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Maaf kijiye, mujhe technical issue aa raha hai. Kya main aapko thoda ruk kar call back kar sakti hoon?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "affirm_callback",
+          "utterance": "Theek hai, aap baad mein call kar lena."
+        }
+      ]
+    },
+    {
+      "scenario_id": "ERROR_CANNOT_HEAR",
+      "description": "Agent cannot hear customer properly and asks them to repeat.",
+      "conversation_flow": [
+        {
+          "speaker": "agent",
+          "message": "Maaf kijiye, main aapki baat sahi se sun nahi payi. Kya aap please phir se bata sakte hain?"
+        },
+        {
+          "speaker": "customer",
+          "intent": "repeat_message",
+          "utterance": "Main phir se bata deta hun..."
+        }
+      ]
+    }
+  ]
+}

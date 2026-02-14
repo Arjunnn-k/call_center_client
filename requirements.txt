@@ -1,0 +1,10 @@
+livekit>=1.0
+livekit-agents[ultravox,deepgram,cartesia,silero,turn-detector,openai,elevenlabs]~=1.2
+livekit-plugins-noise-cancellation~=0.2
+python-dotenv~=1.0
+#installed later
+google-genai>=0.3.0
+opentelemetry-api>=1.26.0
+opentelemetry-sdk>=1.26.0
+livekit-plugins-google
+livekit-plugins-speechify

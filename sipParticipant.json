@@ -1,0 +1,10 @@
+{
+  "sip_number": "00919240918590",
+  "sip_trunk_id": "ST_fhkeSrMVHP4W",
+  "sip_call_to": "9358214529",
+  "room_name": "my-sip-room",
+  "participant_identity": "sip-test",
+  "participant_name": "Test Caller",
+  "krisp_enabled": true,
+  "wait_until_answered": true
+}

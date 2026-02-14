@@ -1,0 +1,9 @@
+{
+    "trunk": {
+      "name": "My outbound trunk 2",
+      "address": "110.227.250.148:3300",
+      "numbers": ["00919240918590"],
+      "authUsername": "49000",
+      "authPassword": "Wan!#1234549000"
+    }
+  }
