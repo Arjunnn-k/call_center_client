@@ -265,7 +265,7 @@ class CallTrackingAPI:
 
     def __init__(self):
         self.api_base_url = os.getenv(
-            "API_BASE_URL", "https://callerapi.91wheels.com/api"
+            "API_BASE_URL", "http://localhost:6011/api"
         )
         self.api_timeout = 10  # seconds
         self.session: Optional[aiohttp.ClientSession] = None
