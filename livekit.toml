@@ -1,5 +1,6 @@
 [project]
-  subdomain = "call-agent-0w038rtg"
+  subdomain = "vansunmediatech-528sceq4"
 
 [agent]
-  id = "CA_R7wsFnJvmCQn"
+  id = "CA_jxxQfPhf9NzV"
+  region = "india"

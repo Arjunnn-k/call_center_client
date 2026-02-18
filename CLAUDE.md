@@ -29,6 +29,8 @@ python3 example_usage.py                # Run example usage scenarios
 ```
 
 ### Making Test Calls
+
+**Sales Inquiry Call (Default - conversation_id: 0):**
 ```bash
 lk dispatch create \
   --new-room \
@@ -41,7 +43,23 @@ lk dispatch create \
   }'
 ```
 
-**Note:** The `sip_trunk_id` in metadata is optional. If not provided, the agent will use the `SIP_OUTBOUND_TRUNK_ID` environment variable as a fallback.
+**Post-Purchase Survey Call (conversation_id: 1):**
+```bash
+lk dispatch create \
+  --new-room \
+  --agent-name outbound-caller \
+  --metadata '{
+    "conversation_id": 1,
+    "phone_number": "+1234567890",
+    "sip_trunk_id": "ST_xxxxx",
+    "dial_info": {"name": "Customer", "gender": "male"},
+    "vehicle_info": {"model": "Honda Activa"}
+  }'
+```
+
+**Notes:**
+- The `conversation_id` field determines which conversation flow to use (defaults to 0 if not provided)
+- The `sip_trunk_id` in metadata is optional. If not provided, the agent will use the `SIP_OUTBOUND_TRUNK_ID` environment variable as a fallback.
 
 ## Architecture
 
@@ -49,11 +67,12 @@ lk dispatch create \
 
 **agent.py** - Main agent implementation with four key systems:
 
-1. **ConversationManager** (lines 68-172)
-   - Loads conversation data from local `conversation.json` file
+1. **ConversationManager** (lines 68-190)
+   - Loads conversation data from multiple conversation files based on `conversation_id`
    - Supports metadata overrides for per-call customization
-   - Handles scenario-based conversation flows with variable substitution
-   - Priority: File → File+Metadata → Metadata only
+   - Handles intent-based conversation flows with variable substitution
+   - Priority: conversation_id → File → File+Metadata → Metadata only
+   - Default conversation_id is 0 (Honda sales pitch)
 
 2. **CallTrackingAPI** (lines 173-295)
    - REST API integration for call status tracking
@@ -74,17 +93,38 @@ lk dispatch create \
 
 ### Conversation System
 
-The agent uses a scenario-based conversation system defined in `conversation.json`:
+The agent supports multiple conversation types, selected via `conversation_id` in metadata:
 
-- **conversation_scenarios**: Array of different call flow scenarios (price inquiry, test drive, etc.)
-- **agent_response_scripts**: Reusable script templates with variable substitution
-- **conversation_flow**: Sequence of agent/customer interactions per scenario
+#### Available Conversation Types
 
-Variables automatically substituted in scripts:
+| ID | File | Use Case | Description |
+|----|------|----------|-------------|
+| 0 | `conversation_0.json` | **Sales Inquiry** (Default) | Outbound call for product inquiry, handles price questions, test drives, dealership lookup |
+| 1 | `conversation_1.json` | **Post-Purchase Survey** | Customer satisfaction survey for recent buyers (5-7 minute survey) |
+
+#### Conversation Structure
+
+Each conversation file is intent-based and contains:
+
+- **instructions**: Main agent behavior guidance and context
+- **intent_responses**: Mapping of customer intents to response guidance and follow-up intents
+- **response_guidance**: Examples and style guidance for each response type
+- **conversation_flow_guidance**: Overall flow rules and best practices
+- **number_pronunciation_rules**: TTS-specific pronunciation rules
+
+#### Variable Substitution
+
+Variables automatically substituted in responses:
 - `{sir_madam}`, `{mr_mrs}` - Gender-based honorifics
 - `{customer_name}`, `{agent_name}` - Person names
 - `{model_name}`, `{on_road_price}`, `{city_name}` - Product details
 - `{raha_rahi}`, `{chahta_chahti}`, `{sakte_sakti}` - Gender-inflected verbs (Hindi)
+
+#### Adding New Conversation Types
+
+1. Create a new conversation file: `conversation_2.json`, `conversation_3.json`, etc.
+2. Update `CONVERSATION_FILES` mapping in agent.py (lines 72-78)
+3. Use it by passing `"conversation_id": 2` in dispatch metadata
 
 ### Function Tools
 
@@ -140,10 +180,18 @@ Example with dynamic trunk ID:
 
 ### Conversation Data Sources
 
-Priority order (see CONVERSATION_SETUP.md for details):
-1. Job metadata (`conversation_data` field)
-2. Metadata overrides merged with file data
-3. Local `conversation.json` file (default)
+The agent selects conversation files based on `conversation_id` from metadata:
+
+1. Extract `conversation_id` from metadata (defaults to 0)
+2. Load corresponding conversation file (`conversation_0.json`, `conversation_1.json`, etc.)
+3. Optionally merge metadata overrides with file data
+4. Fallback to metadata-only if file fails
+
+**Selection Priority:**
+- `conversation_id` in metadata → specific conversation file
+- No `conversation_id` → defaults to 0 (Honda sales pitch)
+- CONVERSATION_FILE environment variable (overrides all)
+- Metadata `conversation_data` field (complete override)
 
 ## Key Dependencies
 
@@ -155,8 +203,9 @@ Priority order (see CONVERSATION_SETUP.md for details):
 
 ## Important Files
 
-- **conversation.json** - Conversation scenarios and scripts
-- **agent.py** - Main agent implementation
+- **conversation_0.json** - Sales inquiry conversation (default)
+- **conversation_1.json** - Post-purchase survey conversation
+- **agent.py** - Main agent implementation (includes CONVERSATION_FILES mapping at lines 72-78)
 - **livekit.toml** - LiveKit project configuration
 - **requirements.txt** - Python dependencies
 - **CONVERSATION_SETUP.md** - Detailed conversation system documentation

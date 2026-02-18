@@ -54,3 +54,5 @@ venv/
 .env.local
 
 __pycache__/
+
+README.md

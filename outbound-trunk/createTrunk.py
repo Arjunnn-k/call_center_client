@@ -38,7 +38,7 @@ async def main():
   trunk = SIPOutboundTrunkInfo(
     name="Elision without auth",
     address="103.20.104.146:34222",
-    numbers=["919484952313"],
+    numbers=["917938311702"],
   )
 
   request = CreateSIPOutboundTrunkRequest(

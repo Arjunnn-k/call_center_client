@@ -1,5 +1,5 @@
 livekit>=1.0
-livekit-agents[ultravox,deepgram,cartesia,silero,turn-detector,openai,elevenlabs]~=1.2
+livekit-agents[cartesia,silero,turn-detector,openai, elevenlabs, google, deepgram]~=1.2
 livekit-plugins-noise-cancellation~=0.2
 python-dotenv~=1.0
 #installed later
