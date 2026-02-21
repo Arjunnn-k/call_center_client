@@ -43,7 +43,7 @@ from livekit.agents import (
     function_tool,
 )
 from livekit.plugins import cartesia, deepgram, openai, silero, elevenlabs, google
-from llm_http_logger import make_logged_openai_client
+from llm_http_logger import make_logged_openai_client, get_in_memory_logs_for_tag
 
 #cartesia forIA : Text to speech
 #deepgram for : STT
@@ -534,7 +534,7 @@ class CallTrackingAPI:
             self.session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=aiohttp.ClientTimeout(total=self.api_timeout),
-                headers={"Content-Type": "application/json"},
+                # headers={"Content-Type": "application/json"},
             )
             logger.info(f"Created new HTTP session for API calls to {self.api_base_url}")
         return self.session
@@ -692,9 +692,147 @@ class CallTrackingAPI:
             await self.session.close()
             logger.info("✅ API client session closed")
 
+    async def send_llm_logs(
+        self,
+        room_name: str,
+        phone_number: str,
+        logs: list[dict],
+    ):
+        """Send raw LLM call/chunk logs for a call to the backend."""
+        url = f"{self.api_base_url}/call-tracking/llm-logs"
+
+        if not logs:
+            logger.info(f"ℹ️ No LLM logs to send for room={room_name}")
+            return None
+
+        try:
+            session = await self._get_session()
+
+            payload = {
+                "roomName": room_name,
+                "phoneNumber": phone_number,
+                "logs": logs,
+                "timestamp": str(int(time.time() * 1000)),
+            }
+
+            # Remove None values, just in case
+            payload = {k: v for k, v in payload.items() if v is not None}
+
+            async with session.post(url, json=payload) as response:
+                if response.status in (200, 201):
+                    result = await response.json()
+                    logger.info(
+                        f"✅ LLM logs sent to API for {room_name} (count={len(logs)})"
+                    )
+                    return result
+                else:
+                    error_text = await response.text()
+                    logger.warning(
+                        f"⚠️ Failed to send LLM logs to {url}: "
+                        f"HTTP {response.status} - {error_text}"
+                    )
+                    return None
+
+        except asyncio.TimeoutError as e:
+            logger.error(f"⏱️ Timeout sending LLM logs to {url} for {room_name}: {e}")
+        except aiohttp.ClientError as e:
+            logger.error(
+                f"❌ aiohttp ClientError sending LLM logs: {type(e).__name__} - {e}"
+            )
+        except Exception as e:
+            logger.error(
+                f"❌ Unexpected error sending LLM logs to {url}: {type(e).__name__} - {e}"
+            )
+            logger.error(f"Traceback: {traceback.format_exc()}")
+
+        return None
+
+    async def send_llm_logs_file(
+        self,
+        room_name: str,
+        phone_number: str,
+        file_path: str,
+        compressed: bool = True,
+        cleanup_on_success: bool = True,
+    ):
+        """
+        Upload LLM logs as a file using multipart/form-data.
+
+        Args:
+            room_name: Room identifier
+            phone_number: Phone number
+            file_path: Path to the log file (.jsonl or .jsonl.gz)
+            compressed: Whether the file is gzip compressed
+            cleanup_on_success: Delete file after successful upload
+        """
+        url = f"{self.api_base_url}/call-tracking/llm-logs/upload"
+
+        try:
+            import os
+
+            if not os.path.exists(file_path):
+                logger.error(f"❌ Log file not found: {file_path}")
+                return None
+
+            file_size = os.path.getsize(file_path)
+            logger.info(
+                f"📤 Uploading LLM log file: {file_path} ({file_size:,} bytes)"
+            )
+
+            session = await self._get_session()
+
+            # Build multipart form-data
+            data = aiohttp.FormData()
+            data.add_field("roomName", room_name)
+            data.add_field("phoneNumber", phone_number)
+            data.add_field("compressed", str(compressed).lower())
+            data.add_field("timestamp", str(int(time.time() * 1000)))
+
+            filename = os.path.basename(file_path)
+            with open(file_path, "rb") as f:
+                file_content = f.read()
+
+            data.add_field(
+                "file",
+                file_content,
+                filename=filename,
+                content_type="application/gzip" if compressed else "application/x-ndjson",
+            )
+
+            # ✅ No headers override here – let aiohttp set multipart/form-data correctly
+            timeout = aiohttp.ClientTimeout(total=60)
+            async with session.post(url, data=data, timeout=timeout) as response:
+                if response.status in (200, 201):
+                    result = await response.json()
+                    logger.info(
+                        f"✅ LLM log file uploaded successfully: {result.get('savedCount', 0)} logs"
+                    )
+
+                    if cleanup_on_success:
+                        try:
+                            os.remove(file_path)
+                            logger.info(f"🗑️ Deleted local file: {file_path}")
+                        except Exception as e:
+                            logger.warning(f"⚠️ Failed to delete file: {e}")
+
+                    return result
+                else:
+                    error_text = await response.text()
+                    logger.error(
+                        f"❌ Failed to upload LLM log file: HTTP {response.status} - {error_text}"
+                    )
+                    return None
+
+        except asyncio.TimeoutError:
+            logger.error(f"⏱️ Timeout uploading LLM log file to {url}")
+        except Exception as e:
+            logger.error(f"❌ Error uploading LLM log file: {type(e).__name__} - {e}")
+            logger.error(f"Traceback: {traceback.format_exc()}")
+
+        return None
+
 
 api_client = CallTrackingAPI()
-
 
 # ===================================================================
 #  Helper function to format JSON for logging (first 10 lines only)
@@ -968,21 +1106,21 @@ class PromptBuilder:
                 parts.append(f"• {guideline}")
 
             # Build survey flow with proper turn-taking
-            # flow_lines = ["\n=== CONVERSATION SCRIPT - FOLLOW EXACTLY ===\n"]
-            # flow_lines.append("⚠️ CRITICAL: You MUST follow the script in task_and_goals EXACTLY as specified below.")
-            # flow_lines.append("⚠️ You MUST follow the script in the EXACT ORDER it is presented.")
-            # flow_lines.append("⚠️ Do NOT skip any sections, scripts, or questions.")
-            # flow_lines.append("⚠️ Do NOT deviate from the script unless explicitly instructed otherwise.")
-            # flow_lines.append("")
-            # flow_lines.append("=== TURN-TAKING RULES ===")
-            # flow_lines.append("CRITICAL TURN-TAKING RULES:")
-            # flow_lines.append("- After EVERY statement or question, you MUST STOP and WAIT for the user to respond.")
-            # flow_lines.append("- Do NOT speak multiple sentences in a row without user response.")
-            # flow_lines.append("- Do NOT proceed to the next question until the user has answered the current one.")
-            # flow_lines.append("- If user is silent, wait patiently. Do NOT fill the silence with more talking.")
-            # flow_lines.append("- After every answer, acknowledge the user for answering the question.")
-            # flow_lines.append("")
-            # flow_lines.append("=== FOLLOW THIS SCRIPT EXACTLY ===\n")
+            flow_lines = ["\n=== CONVERSATION SCRIPT - FOLLOW EXACTLY ===\n"]
+            flow_lines.append("⚠️ CRITICAL: You MUST follow the script in task_and_goals EXACTLY as specified below.")
+            flow_lines.append("⚠️ You MUST follow the script in the EXACT ORDER it is presented.")
+            flow_lines.append("⚠️ Do NOT skip any sections, scripts, or questions.")
+            flow_lines.append("⚠️ Do NOT deviate from the script unless explicitly instructed otherwise.")
+            flow_lines.append("")
+            flow_lines.append("=== TURN-TAKING RULES ===")
+            flow_lines.append("CRITICAL TURN-TAKING RULES:")
+            flow_lines.append("- After EVERY statement or question, you MUST STOP and WAIT for the user to respond.")
+            flow_lines.append("- Do NOT speak multiple sentences in a row without user response.")
+            flow_lines.append("- Do NOT proceed to the next question until the user has answered the current one.")
+            flow_lines.append("- If user is silent, wait patiently. Do NOT fill the silence with more talking.")
+            flow_lines.append("- After every answer, acknowledge the user for answering the question.")
+            flow_lines.append("")
+            flow_lines.append("=== FOLLOW THIS SCRIPT EXACTLY ===\n")
 
             for section_key, section in conv_data["task_and_goals"].items():
                 # Handle section title
@@ -2329,6 +2467,56 @@ async def entrypoint(job_ctx: JobContext):
 
                         # Optionally clean up local file after upload
                         # os.remove(filename)
+                try:
+                    from llm_http_logger import export_logs_to_file, compress_log_file, clear_tag_logs
+                    import os
+
+                    logger.info(f"🔍 Starting LLM log export for tag: {llm_client_tag}")
+
+                    # Export logs to file
+                    log_file, log_count = export_logs_to_file(llm_client_tag, output_dir="llm_logs")
+                    logger.info(f"🔍 Export result: file={log_file}, count={log_count}")
+
+                    if log_file and log_count > 0:
+                        logger.info(f"📝 Exported {log_count} LLM logs to {log_file}")
+
+                        # Compress file (optional but recommended)
+                        logger.info(f"🗜️ Compressing log file...")
+                        compressed_file = compress_log_file(log_file)
+                        logger.info(f"🗜️ Compressed to: {compressed_file}")
+
+                        # Upload compressed file
+                        logger.info(f"📤 Starting upload to backend...")
+                        result = await api_client.send_llm_logs_file(
+                            room_name=room_name,
+                            phone_number=phone,
+                            file_path=compressed_file,
+                            compressed=True,
+                            cleanup_on_success=True  # Delete after upload
+                        )
+                        logger.info(f"🔍 Upload result: {result}")
+
+                        if result:
+                            logger.info(f"✅ LLM logs uploaded successfully")
+
+                            # Clear in-memory logs
+                            clear_tag_logs(llm_client_tag)
+
+                            # Delete uncompressed file if compression was used
+                            if compressed_file != log_file:
+                                try:
+                                    os.remove(log_file)
+                                except Exception:
+                                    pass
+                        else:
+                            logger.warning(f"⚠️ LLM log upload failed, keeping file: {compressed_file}")
+                    else:
+                        logger.info(f"ℹ️ No LLM logs to upload for tag={llm_client_tag}")
+
+                except Exception as e:
+                    logger.error(f"❌ Failed to export/upload LLM logs: {e}")
+                    logger.error(f"Traceback: {traceback.format_exc()}")
+            
             except Exception as e:
                 logger.error(f"❌ Failed to save/upload transcript: {e}")
                 logger.error(f"Traceback: {traceback.format_exc()}")

@@ -3,9 +3,13 @@ import json
 import time
 import httpx
 import openai as openai_sdk  # <- official OpenAI SDK, NOT livekit.plugins.openai
-from typing import Any
+from collections import defaultdict
+from typing import Any, Dict, List
 import os
 import tempfile
+
+# In-memory log storage per tag (per call)
+_in_memory_logs: Dict[str, List[dict]] = defaultdict(list)
 
 # Base directory: the folder where agent.py / llm_http_logger.py live
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -32,12 +36,14 @@ except OSError as e:
 
 print(f"[LLM-INIT] HTTP logs will be written under: {LLM_HTTP_LOG_DIR}")
 
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
 def _safe_truncate(s: str, limit: int = 4000) -> str:
     return s if len(s) <= limit else s[:limit] + "...(truncated)"
+
 
 def _log_jsonl(record: dict):
     """Append one JSON object as a line into a date-based file."""
@@ -55,6 +61,7 @@ def _log_jsonl(record: dict):
                 pass
             return str(o)
 
+        # Debug: show where we are writing
         print(f"[LLM-FILE-LOG] writing record to {fname}")
         with open(fname, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False, default=_default) + "\n")
@@ -62,12 +69,124 @@ def _log_jsonl(record: dict):
         # Last-resort: don't break the call if logging fails
         print(f"[LLM-FILE-LOG-ERROR] {e}")
 
+
+def append_log_record(tag: str, record: dict):
+    """
+    Append a log record to both:
+      - the in-memory list for this tag (used to send to API later)
+      - the JSONL file on disk (for debugging)
+    """
+    _in_memory_logs[tag].append(record)
+    _log_jsonl(record)
+
+
+def get_in_memory_logs_for_tag(tag: str) -> List[dict]:
+    """Return a copy of all log records for a given tag."""
+    return list(_in_memory_logs.get(tag, []))
+
+
+def export_logs_to_file(
+    tag: str,
+    output_dir: str = "llm_logs"
+) -> tuple:
+    """
+    Export all logs for a tag to a dedicated JSONL file.
+
+    Args:
+        tag: The tag to export logs for
+        output_dir: Directory to save the file (default: "llm_logs")
+
+    Returns:
+        tuple: (filepath, log_count) or (None, 0) if no logs
+    """
+    logs = _in_memory_logs.get(tag, [])
+
+    if not logs:
+        return None, 0
+
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Generate filename: llm_logs/call-{tag}-{timestamp}.jsonl
+    timestamp = int(time.time())
+    safe_tag = tag.replace('/', '_').replace(':', '_')
+    filename = os.path.join(output_dir, f"call-{safe_tag}-{timestamp}.jsonl")
+
+    try:
+        with open(filename, 'w', encoding='utf-8') as f:
+            # Write metadata header (first line)
+            metadata = {
+                "export_type": "llm_logs",
+                "tag": tag,
+                "exported_at": timestamp,
+                "log_count": len(logs),
+                "version": "1.0"
+            }
+            f.write(json.dumps(metadata, ensure_ascii=False) + '\n')
+
+            # Write each log as a line
+            for log in logs:
+                f.write(json.dumps(log, ensure_ascii=False, default=str) + '\n')
+
+        print(f"[LLM-EXPORT] Exported {len(logs)} logs to {filename}")
+        return filename, len(logs)
+
+    except Exception as e:
+        print(f"[LLM-EXPORT-ERROR] Failed to export logs: {e}")
+        return None, 0
+
+
+def compress_log_file(filepath: str) -> str:
+    """
+    Compress a JSONL file with gzip.
+
+    Args:
+        filepath: Path to the file to compress
+
+    Returns:
+        str: Path to compressed file (.gz) or original path if compression fails
+    """
+    import gzip
+    from pathlib import Path
+
+    try:
+        compressed_path = f"{filepath}.gz"
+
+        with open(filepath, 'rb') as f_in:
+            with gzip.open(compressed_path, 'wb', compresslevel=6) as f_out:
+                f_out.writelines(f_in)
+
+        # Get compression stats
+        original_size = Path(filepath).stat().st_size
+        compressed_size = Path(compressed_path).stat().st_size
+        ratio = (1 - compressed_size / original_size) * 100
+
+        print(f"[LLM-COMPRESS] {os.path.basename(filepath)} -> {os.path.basename(compressed_path)}")
+        print(f"  Original: {original_size:,} bytes")
+        print(f"  Compressed: {compressed_size:,} bytes")
+        print(f"  Saved: {ratio:.1f}%")
+
+        return compressed_path
+
+    except Exception as e:
+        print(f"[LLM-COMPRESS-ERROR] {e}")
+        return filepath  # Return original if compression fails
+
+
+def clear_tag_logs(tag: str):
+    """Clear in-memory logs for a specific tag after successful upload."""
+    if tag in _in_memory_logs:
+        count = len(_in_memory_logs[tag])
+        del _in_memory_logs[tag]
+        print(f"[LLM-CLEAR] Cleared {count} logs from memory for tag={tag}")
+
+
 def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
     """
     Create an OpenAI AsyncClient whose chat.completions.create calls
     are logged (both request payload and streaming chunks).
-    
-    `tag` can be something like f\"{room_name}:{conv_id}\" for easier filtering.
+
+    `tag` can be something like f"{room_name}:conv={conv_id}" for easier filtering.
     """
 
     # Optional: HTTP-level logging via httpx hooks (careful with streaming bodies)
@@ -126,16 +245,15 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
             payload_json = json.dumps(raw_payload, ensure_ascii=False)
             payload = raw_payload
 
-        # Write CALL record to file
-        _log_jsonl(
-            {
-                "type": "CALL",
-                "tag": tag,
-                "request_id": request_id,
-                "ts": _now_ms(),
-                "payload": payload,
-            }
-        )
+        # Write CALL record (memory + file)
+        call_record = {
+            "type": "CALL",
+            "tag": tag,
+            "request_id": request_id,
+            "ts": _now_ms(),
+            "payload": payload,
+        }
+        append_log_record(tag, call_record)
 
         # Also optionally print a short line to terminal
         print(
@@ -146,7 +264,7 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
         # Do the actual OpenAI streaming call
         stream = await orig_create(*args, **kwargs)
 
-        # Wrap the AsyncStream so we can log each chunk to file
+        # Wrap the AsyncStream so we can log each chunk to file + memory
         class LoggingStream:
             def __init__(self, inner):
                 self._inner = inner
@@ -162,9 +280,7 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
                     async for chunk in self._inner:
                         # Serialize chunk safely
                         try:
-                            if hasattr(chunk, "model_dump_json"):
-                                raw = chunk.model_dump()
-                            elif hasattr(chunk, "model_dump"):
+                            if hasattr(chunk, "model_dump"):
                                 raw = chunk.model_dump()
                             else:
                                 raw = {"repr": repr(chunk)}
@@ -178,7 +294,7 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
                             "ts": _now_ms(),
                             "chunk": raw,
                         }
-                        _log_jsonl(record)
+                        append_log_record(tag, record)
 
                         print(
                             f"[LLM-CHUNK] tag={tag} req={request_id} "
