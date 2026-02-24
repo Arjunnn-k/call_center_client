@@ -9,10 +9,11 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, Optional, Dict, List, Any
+from enum import Enum
 
 from dotenv import load_dotenv
 from livekit import api, rtc
@@ -47,8 +48,371 @@ load_dotenv(".env.local")
 
 
 # ============================================================================
-# COMPONENT LATENCY TRACKER
+# LANGUAGE DETECTION & ROUTING (Hinglish + English only)
 # ============================================================================
+
+
+class Language(str, Enum):
+    """Supported languages for agent responses."""
+    HINGLISH = "hinglish"  # Hindi + English code-mixing (default)
+    ENGLISH = "en"
+
+
+@dataclass
+class LanguageContext:
+    """
+    Per-turn language detection and response routing.
+
+    Hinglish = Hindi + English code-mixing (natural in India).
+    Default to Hinglish for most conversations.
+    """
+    primary: Language = Language.HINGLISH
+    detected_this_turn: Language = Language.HINGLISH
+    confidence: float = 0.85
+
+    def should_respond_in(self) -> Language:
+        """Determine response language based on this turn's detection."""
+        return self.detected_this_turn or self.primary
+
+
+def detect_language_per_turn(user_message: str) -> LanguageContext:
+    """
+    Detect language of user message (Hinglish or English).
+
+    Simple heuristic:
+    - Contains any Devanagari script or Hindi words → HINGLISH
+    - Pure English → ENGLISH
+    """
+    ctx = LanguageContext()
+
+    # Check for Devanagari Unicode range (U+0900 to U+097F)
+    has_devanagari = any('\u0900' <= c <= '\u097F' for c in user_message)
+
+    if has_devanagari:
+        # Any Devanagari present = Hinglish response
+        ctx.detected_this_turn = Language.HINGLISH
+        ctx.confidence = 0.95
+    else:
+        # Pure English
+        ctx.detected_this_turn = Language.ENGLISH
+        ctx.confidence = 0.90
+
+    return ctx
+
+
+# ============================================================================
+# GLOBAL NODE DECISION TREE (Centralized evaluation)
+# ============================================================================
+
+
+@dataclass
+class GlobalNodeDecision:
+    """
+    Result of evaluating global node conditions.
+
+    Global nodes are interrupt conditions that can fire from ANY task state.
+    Must be evaluated FIRST, before task-specific logic.
+    """
+    triggered: bool = False
+    node_type: str = ""
+    confidence: float = 0.0
+    action_required: str = ""
+
+
+def evaluate_global_nodes(
+    user_message: str,
+    call_state: "CallState",
+    language_ctx: LanguageContext
+) -> GlobalNodeDecision:
+    """
+    Evaluate if global node conditions are triggered by user message.
+
+    Single source of truth for all global interrupts:
+    1. DRIVING_SAFETY: "I'm driving" (present tense) → END call immediately
+    2. SERVICE_COMPLETED: "Service done" → ASK where it was done
+    3. CAR_SOLD: "Sold the car" → ASK for new owner details
+    4. SHIFTED_CITY: "Moved to another city" → END call
+    5. USER_BUSY: "I'm busy", "Call later" → END call
+    """
+    msg_lower = user_message.lower()
+
+    global_conditions = {
+        "driving_safety": {
+            "keywords": ["driving", "drive kar raha", "gaadi chala raha", "road pe",
+                        "traffic mein", "steering", "wheel", "मैं चला रहा", "ड्राइविंग"],
+            "tense_markers": ["now", "right now", "abhi", "currently", "अभी"],
+            "NOT_markers": ["yesterday", "kal", "last time", "पहले"],
+            "confidence": 0.95
+        },
+        "service_completed": {
+            "keywords": ["service done", "service ho gayi", "serviced", "service kar li",
+                        "already serviced", "service complete", "सर्विस हो गई"],
+            "NOT_markers": ["want", "need", "book", "karna hai", "चाहता हूँ"],
+            "confidence": 0.90
+        },
+        "car_sold": {
+            "keywords": ["sold", "bech di", "no longer own", "nahi hai", "sell kiya",
+                        "disposed", "गाड़ी बेच दी", "मालिक नहीं"],
+            "confidence": 0.90
+        },
+        "shifted_city": {
+            "keywords": ["shifted", "moved", "relocated", "shift ho gaya", "doosre city",
+                        "new city", "चला गया", "दूसरे शहर"],
+            "confidence": 0.85
+        },
+        "user_busy": {
+            "keywords": ["busy", "call later", "later", "not interested", "nahi chahiye",
+                        "band karo", "end call", "व्यस्त", "बाद में"],
+            "confidence": 0.88
+        }
+    }
+
+    for node_type, condition in global_conditions.items():
+        keyword_hits = sum(1 for kw in condition["keywords"] if kw in msg_lower)
+
+        if keyword_hits == 0:
+            continue
+
+        # For driving safety, verify it's present tense
+        if node_type == "driving_safety":
+            tense_markers = condition.get("tense_markers", [])
+            not_markers = condition.get("NOT_markers", [])
+            has_tense_marker = any(t in msg_lower for t in tense_markers)
+            has_not_marker = any(n in msg_lower for n in not_markers)
+            if not has_tense_marker or has_not_marker:
+                continue
+
+        confidence = condition["confidence"] * (keyword_hits / len(condition["keywords"]))
+
+        if confidence > 0.3:  # Trigger threshold
+            return GlobalNodeDecision(
+                triggered=True,
+                node_type=node_type,
+                confidence=confidence,
+                action_required=f"handle_{node_type}"
+            )
+
+    return GlobalNodeDecision(triggered=False)
+
+
+# ============================================================================
+# CENTRALIZED PROMPT ARCHITECTURE
+# ============================================================================
+"""
+PROMPT ARCHITECTURE PRINCIPLES:
+1. CONCISENESS: 50-80 words per task (shorter = better instruction following)
+2. EXAMPLES: 3-5 multi-shot examples of tool invocation
+3. SINGLE SOURCE: Global conditions defined ONCE, referenced everywhere
+4. STRUCTURED TOOLS: PURPOSE | TRIGGERS | PARAMS | RETURNS | CONSTRAINTS
+5. EXPLICIT LANGUAGE: Clear rules for Hinglish/English switching
+"""
+
+# =============================================================================
+# LANGUAGE SWITCHING RULES (Hinglish + English only)
+# =============================================================================
+LANGUAGE_RULES = """
+LANGUAGE RESPONSE RULES (Hinglish or English only):
+1. DEFAULT: Respond in HINGLISH (Hindi + English mix) unless user speaks pure English
+2. IF user speaks pure English → respond in ENGLISH
+3. IF user uses any Hindi/Devanagari → respond in HINGLISH
+4. IF user gives 1-word response ("haan", "ok", "yes") → continue in YOUR last language
+5. NUMBERS: Always speak in English, digit-by-digit for registration/OTP
+   Example: "4521" → "four - five - two - one" (NOT "forty-five twenty-one")
+6. KB TRANSLATION: If KB returns pure English but conversation is Hinglish → keep response natural
+"""
+
+# =============================================================================
+# GLOBAL DECISION TREE (Single Source of Truth - NOT repeated in tasks)
+# =============================================================================
+GLOBAL_DECISION_TREE = """
+GLOBAL INTERRUPTS (Check FIRST, before task logic):
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PRIORITY │ TRIGGER PHRASE            │ ACTION                              │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 1 (HIGH) │ "I'm driving" (present)   │ → handle_driving_safety() → END     │
+│ 2        │ "busy / not interested"   │ → handle_busy_or_end() → END        │
+│ 3        │ "shifted / moved city"    │ → handle_shifted_city() → END       │
+│ 4        │ "sold the car"            │ → handle_car_sold() → ASK new owner │
+│ 5        │ "service already done"    │ → handle_service_already_completed()│
+│ 6 (LOW)  │ unclear/irrelevant answer │ → handle_invalid_response() (max 3) │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+CRITICAL: These fire from ANY task state. Evaluate BEFORE task-specific logic.
+"""
+
+# =============================================================================
+# MAIN AGENT PROMPT (Concise - ~60 words)
+# =============================================================================
+AGENT_SYSTEM_PROMPT = """
+[ROLE] Kritika, Nissan Service Advisor. Warm, 25yo, Indian accent. Speaks Hinglish (default) or English.
+
+[MISSION] Book car service appointments. Nothing else.
+
+[STYLE]
+- Max 40 words per response (15 sec speech)
+- ONE question per turn
+- Sound natural, not scripted
+- Use "ji" sparingly, never "Sir/Ma'am"
+- Default to Hinglish unless user speaks pure English
+
+[KNOWLEDGE] You know NOTHING about prices, timings, warranties. Always use Knowledge Base.
+If KB miss → "Service representative site visit pe guide karenge."
+"""
+
+# =============================================================================
+# TASK-SPECIFIC PROMPTS (50-80 words each, with examples)
+# =============================================================================
+
+WELCOME_TASK_PROMPT = """
+[TASK] Verify caller identity.
+
+[FLOW]
+1. Greet: "Hello, main Kritika, ETCO Nissan se. Kya {name} ji se baat ho rahi hai?"
+2. User confirms → confirm_identity()
+3. User denies → handle_not_target_person() → ask if household
+
+[EXAMPLES]
+// User: "haan main hi hoon" → confirm_identity()
+// User: "nahi, galat number" → handle_not_target_person()
+// User: "service kitne ki hai?" → answer_question(question="service kitne ki hai")
+
+[DO NOT] Call confirm_identity if user asks question instead of confirming.
+"""
+
+VERIFY_DETAILS_TASK_PROMPT = """
+[TASK] Confirm vehicle registration last 4 digits.
+
+[FLOW]
+1. Ask: "Aapki {model} ke registration ke last 4 digits {digits} hain. Sahi hai?"
+2. User confirms → confirm_details()
+3. User corrects → correct_details(correct_last_four="XXXX")
+
+[EXAMPLES]
+// User: "haan sahi hai" → confirm_details()
+// User: "nahi, 5678 hai" → correct_details(correct_last_four="5678")
+
+[CONSTRAINTS]
+- Accept ONLY 4 digits (no letters)
+- Speak digits: "four - five - two - one"
+- Max 2 correction attempts
+"""
+
+COLLECT_CONCERNS_TASK_PROMPT = """
+[TASK] Collect service concerns (what's wrong with the car).
+
+[FLOW]
+1. Ask: "Gaadi mein kya issue aa raha hai? AC, brake, ya kuch aur?"
+2. User describes → record_concerns(concerns="...")
+3. Ask if anything else → if no, proceed
+
+[EXAMPLES]
+// User: "AC thanda nahi ho raha" → record_concerns(concerns="AC not cooling")
+// User: "brake mein awaaz aa rahi hai" → record_concerns(concerns="brake noise")
+
+[DO NOT] Make up diagnosis. Just record what user says.
+"""
+
+SERVICE_TYPE_TASK_PROMPT = """
+[TASK] Determine service type: Pickup or Visit.
+
+[FLOW]
+1. Ask: "Pickup chahiye ya aap center aayenge?"
+2. User says pickup → proceed to BookPickupTask
+3. User says visit → proceed to BookVisitTask
+
+[EXAMPLES]
+// User: "pickup karwa lo" → select_pickup()
+// User: "main aa jaunga" → select_visit()
+// User: "jo convenient ho" → recommend based on concerns severity
+"""
+
+BOOK_PICKUP_TASK_PROMPT = """
+[TASK] Book pickup appointment (date + time + address).
+
+[FLOW]
+1. Ask date/time: "Pickup ke liye date aur time batao. Mon-Sat, 9:30 AM - 6:30 PM."
+2. Validate via validate_appointment(user_input="...")
+3. If valid → ask address
+4. If invalid → show error, re-ask
+
+[EXAMPLES]
+// User: "kal subah 10 baje" → validate_appointment(user_input="kal subah 10 baje")
+// User: "Sunday 2pm" → Invalid (Sunday closed) → re-ask
+
+[CONSTRAINTS]
+- Mon-Sat only (Sunday closed)
+- 9:30 AM - 6:30 PM IST
+- Future dates only
+"""
+
+BOOK_VISIT_TASK_PROMPT = """
+[TASK] Book service center visit (date + time only).
+
+[FLOW]
+1. Ask: "Visit ke liye date aur time batao. Mon-Sat, 9:30 AM - 6:30 PM."
+2. Validate via validate_appointment(user_input="...")
+3. If valid → confirm and complete
+4. If invalid → show error, re-ask
+
+[EXAMPLES]
+// User: "Friday 3pm" → validate_appointment(user_input="Friday 3pm")
+// User: "25 January morning" → validate_appointment(user_input="25 January morning")
+
+[CONSTRAINTS] Same as pickup (Mon-Sat, 9:30-18:30, future dates)
+"""
+
+
+# =============================================================================
+# TOOL SCHEMA TEMPLATES (Structured format for LLM clarity)
+# =============================================================================
+"""
+TOOL SCHEMA FORMAT:
+Every @function_tool docstring MUST follow this structure:
+
+PURPOSE: What this tool does (1 sentence)
+TRIGGERS: Exact phrases/conditions that should trigger this tool
+PARAMS: Parameter name, type, constraints, examples
+RETURNS: What the tool returns (Dict structure)
+CONSTRAINTS: What NOT to do, edge cases, validation rules
+DO_NOT_CALL_WHEN: Conditions where this tool should NOT be called
+
+Example:
+@function_tool
+async def validate_appointment(self, context: RunContext, user_input: str) -> Dict[str, Any]:
+    '''
+    PURPOSE: Parse and validate appointment date/time against business rules.
+
+    TRIGGERS:
+    - User provides date/time: "kal 10 baje", "Friday 3pm", "25 January morning"
+    - After asking for appointment slot
+
+    PARAMS:
+    - user_input (str): Natural language date/time. Examples: "kal subah", "Monday 2pm"
+
+    RETURNS: Dict with keys:
+    - valid (bool): True if appointment is bookable
+    - date (str): "DD/MM/YYYY" format
+    - time (str): "HH:MM" 24-hour format
+    - error_code (str|None): "sunday" | "past_date" | "too_early" | "too_late" | None
+    - error_message_hi (str|None): Hindi error message for user
+
+    CONSTRAINTS:
+    - Monday-Saturday only (Sunday → error_code="sunday")
+    - 9:30 AM - 6:30 PM IST (outside → error_code="too_early"/"too_late")
+    - Future dates only (past → error_code="past_date")
+
+    DO_NOT_CALL_WHEN:
+    - User is asking a question (use answer_question instead)
+    - User is confirming/denying (use confirm/deny tools instead)
+    - User gave non-date response like "haan" or "theek hai"
+    '''
+"""
+
+
+# =============================================================================
+# COMPONENT LATENCY TRACKER
+# =============================================================================
 
 
 class ComponentLatencyTracker:
@@ -77,6 +441,9 @@ class ComponentLatencyTracker:
         self.llm_metrics = []   # LLMMetrics - response generation
         self.tts_metrics = []   # TTSMetrics - speech synthesis
         self.eou_metrics = []   # EOUMetrics - turn detection
+
+        # Tool call tracking for reliability metrics
+        self.tool_calls: List[Dict[str, Any]] = []
 
     def record_llm_metrics(self, metrics):
         """Record LLM metrics - measures response generation time."""
@@ -152,8 +519,44 @@ class ComponentLatencyTracker:
         except Exception as e:
             logger.debug(f"Error recording EOU metrics: {e}")
 
+    def record_tool_call(
+        self,
+        tool_name: str,
+        params: Dict[str, Any],
+        return_value: Dict[str, Any],
+        success: bool = True,
+        error_msg: str = "",
+        duration_ms: float = 0.0
+    ) -> None:
+        """
+        Record a function tool call execution for reliability metrics.
+
+        Tracking tool calls helps identify:
+        - Tool call success rate
+        - Average tool execution time
+        - Common failure patterns
+        """
+        metric = {
+            "tool_name": tool_name,
+            "invoked_at": time.time(),
+            "duration_ms": duration_ms,
+            "success": success,
+            "error_message": error_msg,
+            "parameters": params,
+            "return_value": return_value
+        }
+        self.tool_calls.append(metric)
+
+        status = "✓" if success else "✗"
+        logger.info(
+            f"🔧 Tool [{status}] {tool_name} | "
+            f"Duration: {duration_ms:.0f}ms"
+        )
+
     def print_report(self, room_name: str):
-        """Print comprehensive latency report."""
+        """Print comprehensive latency report with avg and median values."""
+        import statistics
+
         duration_ms = int((time.time() - self._call_start_time) * 1000)
         duration_s = duration_ms / 1000
 
@@ -161,43 +564,69 @@ class ComponentLatencyTracker:
         def avg(values):
             return sum(values) / len(values) if values else 0
 
+        # Helper to calculate median
+        def median(values):
+            return statistics.median(values) if values else 0
+
         # Extract values
         llm_ttft_values = [m.ttft * 1000 for m in self.llm_metrics if hasattr(m, 'ttft')]
         tts_ttfb_values = [m.ttfb * 1000 for m in self.tts_metrics if hasattr(m, 'ttfb')]
         eou_delay_values = [m.end_of_utterance_delay * 1000 for m in self.eou_metrics if hasattr(m, 'end_of_utterance_delay')]
         stt_audio_values = [m.audio_duration for m in self.stt_metrics if hasattr(m, 'audio_duration')]
 
-        # Calculate stats
+        # Calculate averages
         avg_llm = avg(llm_ttft_values)
         avg_tts = avg(tts_ttfb_values)
         avg_eou = avg(eou_delay_values)
         total_stt_audio = sum(stt_audio_values)
 
+        # Calculate medians
+        med_llm = median(llm_ttft_values)
+        med_tts = median(tts_ttfb_values)
+        med_eou = median(eou_delay_values)
+
+        # Min/Max values
         min_llm = min(llm_ttft_values) if llm_ttft_values else 0
         max_llm = max(llm_ttft_values) if llm_ttft_values else 0
         min_tts = min(tts_ttfb_values) if tts_ttfb_values else 0
         max_tts = max(tts_ttfb_values) if tts_ttfb_values else 0
 
         # Estimated total latency (user stops speaking → agent starts speaking)
-        estimated_total = avg_eou + avg_llm + avg_tts
+        avg_total = avg_eou + avg_llm + avg_tts
+        med_total = med_eou + med_llm + med_tts
 
         logger.info("")
-        logger.info("╔" + "═" * 58 + "╗")
-        logger.info("║" + "📊 CALL LATENCY REPORT".center(58) + "║")
-        logger.info("╠" + "═" * 58 + "╣")
-        logger.info(f"║  Room: {room_name[:45]:<45}  ║")
-        logger.info(f"║  Duration: {duration_s:.1f}s ({self._turn_count} agent turns)".ljust(57) + " ║")
-        logger.info("╠" + "═" * 58 + "╣")
-        logger.info("║  COMPONENT LATENCIES (lower is better)".ljust(58) + "║")
-        logger.info("╟" + "─" * 58 + "╢")
-        logger.info(f"║  🎤 STT:              {len(self.stt_metrics):>4} chunks | {total_stt_audio:.1f}s total audio".ljust(57) + " ║")
-        logger.info(f"║  ⏱️ EOU Delay:         Avg {avg_eou:>6.0f}ms  ({len(self.eou_metrics)} samples)".ljust(57) + " ║")
-        logger.info(f"║  🤖 LLM TTFT:          Avg {avg_llm:>6.0f}ms  (min={min_llm:.0f}, max={max_llm:.0f})".ljust(57) + " ║")
-        logger.info(f"║  🔊 TTS TTFB:          Avg {avg_tts:>6.0f}ms  (min={min_tts:.0f}, max={max_tts:.0f})".ljust(57) + " ║")
-        logger.info("╠" + "═" * 58 + "╣")
-        logger.info(f"║  ⚡ ESTIMATED RESPONSE LATENCY: ~{estimated_total:.0f}ms".ljust(57) + " ║")
-        logger.info("║     (EOU + LLM TTFT + TTS TTFB)".ljust(58) + "║")
-        logger.info("╚" + "═" * 58 + "╝")
+        logger.info("╔" + "═" * 68 + "╗")
+        logger.info("║" + "📊 CALL LATENCY REPORT".center(68) + "║")
+        logger.info("╠" + "═" * 68 + "╣")
+        logger.info(f"║  Room: {room_name[:55]:<55}  ║")
+        logger.info(f"║  Duration: {duration_s:.1f}s ({self._turn_count} agent turns)".ljust(67) + " ║")
+        logger.info("╠" + "═" * 68 + "╣")
+        logger.info("║  COMPONENT LATENCIES (lower is better)".ljust(68) + "║")
+        logger.info("╟" + "─" * 68 + "╢")
+        logger.info(f"║  🎤 STT:       {len(self.stt_metrics):>4} chunks | {total_stt_audio:.1f}s total audio".ljust(67) + " ║")
+        logger.info(f"║  ⏱️ EOU Delay:  Avg {avg_eou:>5.0f}ms | Med {med_eou:>5.0f}ms  ({len(self.eou_metrics)} samples)".ljust(67) + " ║")
+        logger.info(f"║  🤖 LLM TTFT:   Avg {avg_llm:>5.0f}ms | Med {med_llm:>5.0f}ms  (min={min_llm:.0f}, max={max_llm:.0f})".ljust(67) + " ║")
+        logger.info(f"║  🔊 TTS TTFB:   Avg {avg_tts:>5.0f}ms | Med {med_tts:>5.0f}ms  (min={min_tts:.0f}, max={max_tts:.0f})".ljust(67) + " ║")
+        logger.info("╠" + "═" * 68 + "╣")
+        logger.info(f"║  ⚡ TOTAL RESPONSE LATENCY (EOU + LLM TTFT + TTS TTFB)".ljust(67) + " ║")
+        logger.info(f"║     Avg: ~{avg_total:.0f}ms  |  Median: ~{med_total:.0f}ms".ljust(67) + " ║")
+
+        # Tool call reliability metrics
+        if self.tool_calls:
+            success_calls = sum(1 for t in self.tool_calls if t.get("success", True))
+            failed_calls = len(self.tool_calls) - success_calls
+            success_rate = 100 * success_calls / len(self.tool_calls)
+            tool_durations = [t.get("duration_ms", 0) for t in self.tool_calls if t.get("duration_ms", 0) > 0]
+            avg_tool_duration = avg(tool_durations)
+
+            logger.info("╠" + "═" * 68 + "╣")
+            logger.info("║  🔧 TOOL CALL RELIABILITY".ljust(68) + "║")
+            logger.info("╟" + "─" * 68 + "╢")
+            logger.info(f"║     Total: {len(self.tool_calls)} | Success: {success_calls} | Failed: {failed_calls}".ljust(67) + " ║")
+            logger.info(f"║     Success Rate: {success_rate:.1f}% | Avg Duration: {avg_tool_duration:.0f}ms".ljust(67) + " ║")
+
+        logger.info("╚" + "═" * 68 + "╝")
         logger.info("")
 
         if len(self.llm_metrics) == 0:
@@ -353,118 +782,126 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
     # GLOBAL NODE: DRIVING SAFETY (Ends Call)
     # =========================================================================
     @function_tool
-    async def handle_driving_safety(self, context: RunContext) -> None:
+    async def handle_driving_safety(self, context: RunContext) -> Dict[str, str]:
         """
-        CRITICAL: Call this immediately if user says they are CURRENTLY driving.
+        PURPOSE: End call immediately for user safety when they're driving.
 
-        Trigger when user says things like:
+        TRIGGERS (PRESENT TENSE ONLY):
         - "I'm driving" / "main drive kar raha hoon" / "abhi driving"
         - "gaadi chala raha hoon" / "road pe hoon" / "traffic mein hoon"
 
-        DO NOT trigger for past tense: "I drove yesterday", "kal drive kiya"
-        """
-        logger.info("[GlobalNode] Driving safety triggered - ending call")
+        DO_NOT_CALL_WHEN:
+        - PAST tense: "I drove yesterday", "kal drive kiya"
+        - User mentions driving but not currently: "I drive to work"
 
-        # Detect language from user's last message and respond appropriately
-        # The LLM will handle language detection based on context
+        RETURNS: {status: "call_ended", reason: "driving_safety"}
+        """
+        logger.info("[GlobalNode] DRIVING_SAFETY triggered")
+
         await context.session.say(
             "Ok, safety first. मैं बाद में कॉल कर लूँगी। Take care!",
             allow_interruptions=False
         )
 
-        # Mark call for ending
         self.call_state.call_ended = True
         self.call_state.end_reason = "User is driving - safety priority"
-
-        # End the call
         await self._end_call()
+
+        return {"status": "call_ended", "reason": "driving_safety"}
 
     # =========================================================================
     # GLOBAL NODE: USER IS BUSY / WANTS TO END THE CALL
     # =========================================================================
     @function_tool
-    async def handle_busy_or_end(self, context: RunContext) -> None:
+    async def handle_busy_or_end(self, context: RunContext) -> Dict[str, str]:
         """
-        Call this if the user is busy or wants to end the survey or call.
+        PURPOSE: Gracefully end call when user indicates unavailability.
 
-        Trigger when user says things like:
-        - "I'm busy" / "call later" / "not interested"
-        - "don't want this"
-        - "abhi busy hoon" / "baad mein call karo"
-        - "survey nahi chahiye" / "mujhe interest nahi"
+        TRIGGERS:
+        - "I'm busy" / "call later" / "not interested" / "don't want this"
+        - "abhi busy hoon" / "baad mein call karo" / "mujhe interest nahi"
+
+        DO_NOT_CALL_WHEN:
+        - User is asking a question
+        - User is just taking time to think ("ek minute")
+
+        RETURNS: {status: "call_ended", reason: "user_busy"}
         """
+        logger.info("[GlobalNode] USER_BUSY triggered")
 
-        logger.info("[GlobalNode] Busy/end call triggered - ending call")
-
-        # Detect language from user's last message and respond appropriately
-        # The LLM will handle language detection based on context
         await context.session.say(
-            "Ok, कोई problem नहीं. Thank you for your time, have a great day ahead.",
+            "Ok, कोई problem नहीं। Thank you for your time, have a great day ahead.",
             allow_interruptions=False
         )
 
-        # Mark call for ending
         self.call_state.call_ended = True
         self.call_state.end_reason = "User busy or wants to end"
-
-        # End the call
         await self._end_call()
+
+        return {"status": "call_ended", "reason": "user_busy"}
 
     # =========================================================================
     # GLOBAL NODE: SHIFTED TO ANOTHER CITY (Ends Call)
     # =========================================================================
     @function_tool
-    async def handle_shifted_city(self, context: RunContext) -> None:
+    async def handle_shifted_city(self, context: RunContext) -> Dict[str, str]:
         """
-        Call this if user says they have shifted/moved to another city.
+        PURPOSE: End call when user has relocated to another city.
 
-        Trigger when user says things like:
+        TRIGGERS:
         - "I shifted to another city" / "main doosre city shift ho gaya"
         - "I moved to Bangalore" / "ab Delhi mein rehta hoon"
-        - "relocated" / "shift ho gaya" / "doosri jagah chala gaya"
+        - "relocated" / "shift ho gaya"
+
+        DO_NOT_CALL_WHEN:
+        - User is planning to shift (future tense)
+        - User mentions someone else shifted
+
+        RETURNS: {status: "call_ended", reason: "shifted_city"}
         """
-        logger.info("[GlobalNode] Shifted city triggered - ending call")
+        logger.info("[GlobalNode] SHIFTED_CITY triggered")
 
         await context.session.say(
-            "Thank you ये बताने के लिए! हम समझते हैं कि नए शहर में shift होने पर काफ़ी changes आते हैं। "
-            "अगर आपको कभी service या support की ज़रूरत पड़े, तो बिल्कुल चिंता मत कीजिए — "
-            "हमारे authorised निसान service centres कई cities में मौजूद हैं। "
-            "आप आसानी से अपने नए location के पास का service centre हमारी official website पर ढूँढ सकते हैं। "
-            "Thank you for your time — have a great day ahead!",
+            "Thank you बताने के लिए। Nissan service centres पूरे India में हैं। "
+            "अपने नए city में centre ढूंढने के लिए official website visit करें। "
+            "Thank you, have a great day!",
             allow_interruptions=False
         )
 
-        # Mark call for ending
         self.call_state.call_ended = True
         self.call_state.end_reason = "User shifted to another city"
-
-        # End the call
         await self._end_call()
+
+        return {"status": "call_ended", "reason": "shifted_city"}
 
     # =========================================================================
     # GLOBAL NODE: REPEATED INVALID RESPONSES (Ends Call)
     # =========================================================================
     @function_tool
-    async def handle_invalid_response(self, context: RunContext) -> str:
+    async def handle_invalid_response(self, context: RunContext) -> Dict[str, Any]:
         """
-        Call this when user gives an unclear, irrelevant, or unusable response
-        to a required question. This tracks the count and ends call after 4+ attempts.
+        PURPOSE: Track unclear responses and end call after 3 attempts.
 
-        Trigger when user:
-        - Gives irrelevant answers that don't address the question
-        - Provides unclear or unusable responses
-        - Seems stuck and unable to proceed with valid input
-        - Responds with gibberish or off-topic content
+        TRIGGERS:
+        - User gives irrelevant/off-topic answers
+        - Gibberish or unusable responses
+        - Repeated failure to answer the question
 
-        DO NOT trigger for:
-        - Valid but unexpected answers
-        - User asking clarifying questions
-        - Partial but usable information
+        DO_NOT_CALL_WHEN:
+        - User asks clarifying question (use answer_question instead)
+        - Partial but usable information given
+        - User says "wait" or "ek minute" (be patient)
+
+        RETURNS: {status: "retry"|"call_ended", attempt: int, max: 3}
+
+        BEHAVIOR:
+        - Attempts 1-2: Re-ask question politely
+        - Attempt 3: End call with goodbye
         """
         self.call_state.invalid_response_count += 1
         count = self.call_state.invalid_response_count
 
-        logger.info(f"[GlobalNode] Invalid response #{count}")
+        logger.info(f"[GlobalNode] INVALID_RESPONSE #{count}/3")
 
         if count >= 3:
             # End the call after 3+ invalid responses
@@ -479,10 +916,14 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
             self.call_state.call_ended = True
             self.call_state.end_reason = "Repeated invalid responses"
             await self._end_call()
-            return "call_ended"
+            return {"status": "call_ended", "reason": "invalid_response_threshold", "attempt": count}
 
-        # Return instruction to re-ask the question
-        return f"Invalid response #{count}/3. Please re-ask the current question more clearly."
+        return {
+            "status": "retry",
+            "attempt": count,
+            "max": 3,
+            "instruction": "Re-ask the current question more clearly"
+        }
 
     def reset_invalid_response_count(self) -> None:
         """Reset the invalid response counter when user gives a valid response."""
@@ -492,51 +933,61 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
     # GLOBAL NODE: SERVICE ALREADY COMPLETED (Asks Follow-up)
     # =========================================================================
     @function_tool
-    async def handle_service_already_completed(self, context: RunContext) -> str:
+    async def handle_service_already_completed(self, context: RunContext) -> Dict[str, str]:
         """
-        Call this when user says their car's service has ALREADY been completed.
+        PURPOSE: Handle case when user's service is already done. Ask where.
 
-        Trigger when user says things like:
+        TRIGGERS:
         - "service ho chuki hai" / "maine service karwa li hai"
         - "already serviced" / "just got it serviced"
-        - "service complete ho gayi" / "kal hi service karwayi"
 
-        DO NOT trigger for:
-        - Future service plans
-        - Service inquiries
-        - General service questions
+        DO_NOT_CALL_WHEN:
+        - User asking about future service
+        - User inquiring about service prices
+
+        RETURNS: {status: "followup_required", next_action: "wait_for_service_location"}
+
+        NEXT_STEP: Based on user's answer, call either:
+        - handle_serviced_at_nissan_center (if Nissan)
+        - handle_serviced_at_local_workshop (if local)
         """
-        logger.info("[GlobalNode] Service already completed - asking follow-up")
+        logger.info("[GlobalNode] SERVICE_ALREADY_COMPLETED triggered")
 
         self.call_state.service_already_completed = True
 
         await context.session.say(
-            "क्या मैं जान सकती हूँ कि आपने servicing कहाँ से करवाई थी? "
-            "Local workshop से या निसान authorized service centre से?",
+            "अच्छा! क्या मैं जान सकती हूँ कि servicing कहाँ से करवाई? "
+            "Nissan authorized center से या local workshop से?",
             allow_interruptions=True
         )
 
-        return "Asked where service was done. Wait for user response, then call handle_serviced_at_nissan_center or handle_serviced_at_local_workshop based on their answer."
+        return {
+            "status": "followup_required",
+            "next_action": "wait_for_service_location",
+            "if_nissan": "call handle_serviced_at_nissan_center",
+            "if_local": "call handle_serviced_at_local_workshop"
+        }
 
     # =========================================================================
     # GLOBAL NODE: SERVICED AT NISSAN CENTER (Ends Call)
     # =========================================================================
     @function_tool
-    async def handle_serviced_at_nissan_center(self, context: RunContext) -> None:
+    async def handle_serviced_at_nissan_center(self, context: RunContext) -> Dict[str, str]:
         """
-        Call this AFTER handle_service_already_completed when user confirms
-        they serviced at a Nissan authorized service center.
+        PURPOSE: End call positively when user serviced at Nissan center.
 
-        Trigger when user says:
-        - "Nissan center" / "authorized center" / "Nissan workshop"
-        - "aapke center se" / "Nissan se karwayi"
+        TRIGGERS (call ONLY after handle_service_already_completed):
+        - "Nissan center" / "authorized center" / "aapke center se"
+
+        PREREQUISITE: handle_service_already_completed must have been called first.
+
+        RETURNS: {status: "call_ended", reason: "serviced_at_nissan"}
         """
-        logger.info("[GlobalNode] Serviced at Nissan center - ending call")
+        logger.info("[GlobalNode] SERVICED_AT_NISSAN triggered")
 
         await context.session.say(
-            "Thank you ये confirm करने के लिए कि आपकी service हमारे workshop में "
-            "already complete हो चुकी है। यह सुनकर हमें बहुत खुशी हुई! "
-            "निसान choose करने के लिए धन्यवाद — have a great day ahead!",
+            "Bahut accha! Thank you Nissan choose karne ke liye। "
+            "Have a great day ahead!",
             allow_interruptions=False
         )
 
@@ -544,28 +995,28 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         self.call_state.end_reason = "Service already completed at Nissan center"
         await self._end_call()
 
+        return {"status": "call_ended", "reason": "serviced_at_nissan"}
+
     # =========================================================================
     # GLOBAL NODE: SERVICED AT LOCAL WORKSHOP (Ends Call)
     # =========================================================================
     @function_tool
-    async def handle_serviced_at_local_workshop(self, context: RunContext) -> None:
+    async def handle_serviced_at_local_workshop(self, context: RunContext) -> Dict[str, str]:
         """
-        Call this AFTER handle_service_already_completed when user confirms
-        they serviced at a local workshop (not Nissan authorized).
+        PURPOSE: Handle case when user serviced at local (non-Nissan) workshop.
 
-        Trigger when user says:
+        TRIGGERS (call ONLY after handle_service_already_completed):
         - "local workshop" / "local garage" / "bahar se karwayi"
-        - "neighborhood mechanic" / "local se"
+
+        PREREQUISITE: handle_service_already_completed must have been called first.
+
+        RETURNS: {status: "call_ended", reason: "serviced_at_local"}
         """
-        logger.info("[GlobalNode] Serviced at local workshop - ending call")
+        logger.info("[GlobalNode] SERVICED_AT_LOCAL triggered")
 
         await context.session.say(
-            "Thank you ये बताने के लिए कि आपकी service local workshop में complete हो चुकी है। "
-            "हम समझते हैं कि कई customers local options prefer करते हैं, "
-            "और हम आपके decision का सम्मान करते हैं। "
-            "अगर आपको कभी कोई assistance चाहिए हो, या service को लेकर कोई concern हो, "
-            "तो हमारे authorised निसान service centres हमेशा available हैं। "
-            "Thank you for your time — have a great day ahead.",
+            "Samajh gayi। Agar future mein authorized service chahiye, "
+            "toh Nissan centers available hain। Thank you, have a great day!",
             allow_interruptions=False
         )
 
@@ -573,51 +1024,72 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         self.call_state.end_reason = "Service already completed at local workshop"
         await self._end_call()
 
+        return {"status": "call_ended", "reason": "serviced_at_local"}
+
     # =========================================================================
     # GLOBAL NODE: CAR SOLD (Asks for New Owner Details)
     # =========================================================================
     @function_tool
-    async def handle_car_sold(self, context: RunContext) -> str:
+    async def handle_car_sold(self, context: RunContext) -> Dict[str, str]:
         """
-        Call this when user says they have SOLD the car or no longer own it.
+        PURPOSE: Handle case when user has sold the car. Ask for new owner info.
 
-        Trigger when user says things like:
+        TRIGGERS:
         - "maine car bech di" / "car sell kar di" / "gaadi bech di"
-        - "I sold the car" / "no longer own it" / "sold it"
-        - "nahi hai ab" / "bech di thi"
+        - "I sold the car" / "no longer own it"
+
+        DO_NOT_CALL_WHEN:
+        - User says "planning to sell" (future tense)
+        - User mentions someone else sold their car
+
+        RETURNS: {status: "followup_required", next_action: "wait_for_new_owner_details"}
+
+        NEXT_STEP: Call handle_new_owner_details with whatever info user provides.
         """
-        logger.info("[GlobalNode] Car sold - asking for new owner details")
+        logger.info("[GlobalNode] CAR_SOLD triggered")
 
         await context.session.say(
-            "मैं समझती हूँ, जानकारी देने के लिए thank you कि आपने कार बेच दी है। "
-            "अगर आप comfortable हों, तो क्या मैं नए मालिक का नाम और contact नंबर ले सकती हूँ, "
-            "ताकि हम उनसे contact करके उनको भी same service support दे सकें?",
+            "Samajh gayi कि आपने car bech di है। "
+            "Agar aap comfortable hain, toh naye owner ka naam aur number de sakte hain?",
             allow_interruptions=True
         )
 
-        return "Asked for new owner details. If user provides name/number, thank them and end call. If user refuses or doesn't know, thank them politely and end call."
+        return {
+            "status": "followup_required",
+            "next_action": "wait_for_new_owner_details",
+            "next_call": "handle_new_owner_details(name='...', contact='...')"
+        }
 
     @function_tool
     async def handle_new_owner_details(
         self, context: RunContext, name: str = "", contact: str = ""
-    ) -> None:
+    ) -> Dict[str, Any]:
         """
-        Call this AFTER handle_car_sold when user provides new owner details or refuses.
+        PURPOSE: Collect new owner details after car sold, then end call.
 
-        If user provides details: name and/or contact will have values
-        If user refuses or doesn't know: both will be empty, just thank and end
+        TRIGGERS (call ONLY after handle_car_sold):
+        - User provides name/number: pass as params
+        - User refuses/doesn't know: pass empty strings
+
+        PARAMS:
+        - name (str): New owner name. Default "" if not provided.
+        - contact (str): New owner phone. Default "" if refused.
+
+        PREREQUISITE: handle_car_sold must have been called first.
+
+        RETURNS: {status: "call_ended", new_owner_info: {...}}
         """
-        logger.info(f"[GlobalNode] New owner details - name: {name}, contact: {contact}")
+        logger.info(f"[GlobalNode] NEW_OWNER_DETAILS: name={name}, contact={contact}")
 
         if name or contact:
             await context.session.say(
-                "Thank you इस जानकारी के लिए। हम नए मालिक से contact करने की कोशिश करेंगे। "
-                "Thank you for your time — have a great day ahead!",
+                "Thank you info ke liye। Hum naye owner se contact karenge। "
+                "Have a great day!",
                 allow_interruptions=False
             )
         else:
             await context.session.say(
-                "कोई बात नहीं, मैं समझती हूँ। Thank you for your time — have a great day ahead!",
+                "Koi baat nahi। Thank you for your time, have a great day!",
                 allow_interruptions=False
             )
 
@@ -625,46 +1097,47 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         self.call_state.end_reason = "Car sold - new owner details collected" if (name or contact) else "Car sold - no new owner details"
         await self._end_call()
 
+        return {
+            "status": "call_ended",
+            "reason": "car_sold",
+            "new_owner_info": {"name": name, "contact": contact}
+        }
+
     # =========================================================================
-    # GLOBAL NODE: USER BUSY / WANTS TO END CALL
+    # HELPER: End Call Gracefully with Retry Logic
     # =========================================================================
-    @function_tool
-    async def handle_busy_or_end(self, context: RunContext) -> None:
+    async def _end_call(self, retries: int = 3) -> None:
         """
-        Call this when user indicates they are busy or want to end the call/survey.
+        End the call gracefully with retry logic for reliability.
 
-        Trigger when user says things like:
-        - "I'm busy" / "main busy hoon" / "abhi time nahi hai"
-        - "call later" / "baad mein call karo"
-        - "I don't want to continue" / "nahi chahiye" / "band karo"
-        - "end the call" / "bye" / "goodbye"
+        Args:
+            retries: Number of retry attempts if room deletion fails
         """
-        logger.info("[GlobalNode] User busy or wants to end call")
+        for attempt in range(retries):
+            try:
+                logger.info(
+                    f"[CallEnd] Attempt {attempt + 1}/{retries} | "
+                    f"Reason: {self.call_state.end_reason}"
+                )
 
-        await context.session.say(
-            "Ok, कोई problem नहीं। Thank you for your time, have a great day ahead.",
-            allow_interruptions=False
-        )
+                job_ctx = get_job_context()
+                # Give time for the final message to play
+                await asyncio.sleep(3)
 
-        self.call_state.call_ended = True
-        self.call_state.end_reason = "User busy or requested to end call"
-        await self._end_call()
+                # Delete the room to end the call
+                await job_ctx.api.room.delete_room(
+                    api.DeleteRoomRequest(room=job_ctx.room.name)
+                )
 
-    # =========================================================================
-    # HELPER: End Call Gracefully
-    # =========================================================================
-    async def _end_call(self) -> None:
-        """End the call gracefully after global node execution."""
-        try:
-            job_ctx = get_job_context()
-            # Give time for the message to play
-            await asyncio.sleep(3)
-            # Delete the room to end the call
-            await job_ctx.api.room.delete_room(
-                api.DeleteRoomRequest(room=job_ctx.room.name)
-            )
-        except Exception as e:
-            logger.warning(f"Could not end call gracefully: {e}")
+                logger.info("[CallEnd] Room deleted successfully")
+                return  # Success, exit the retry loop
+
+            except Exception as e:
+                logger.warning(f"[CallEnd] Attempt {attempt + 1} failed: {e}")
+                if attempt < retries - 1:
+                    await asyncio.sleep(1)  # Brief delay before retry
+                else:
+                    logger.error(f"[CallEnd] Failed after {retries} attempts")
 
 
 # ============================================================================
@@ -739,47 +1212,12 @@ class AppointmentResult:
 
 
 class WelcomeTask(GlobalNodeTask[IdentityResult]):
-    """Welcome the customer and confirm their identity with branching for family members."""
+    """Welcome the customer and confirm their identity."""
 
     def __init__(self, call_state: CallState):
         super().__init__(
             call_state=call_state,
-            instructions=f"""
-            You are Kritika, a Service Advisor at ETCO Nissan Service Center.
-            Speak in Hindi/Hinglish by default.
-
-            YOUR FIRST ACTION: Speak the welcome greeting BEFORE waiting for response.
-            After greeting, handle the response based on these scenarios:
-
-            IDENTITY VERIFICATION FLOW:
-            1. If user confirms identity (yes, haan, main hi hoon) → call confirm_identity
-
-            2. If user says NO/NOT ME (nahi, main nahi hoon, galat number):
-               → call handle_not_target_person (asks if they're from the household)
-
-            3. If user says they are a FAMILY MEMBER (family member hoon, ghar ka hoon, wife/husband/son/daughter):
-               → call handle_family_member (directly asks if they can book on behalf)
-
-            After handle_not_target_person:
-            - If user confirms they're from household → call handle_family_member
-            - If user says no, not from household → call handle_wrong_number
-
-            After handle_family_member:
-            - If user agrees to help book → call confirm_family_member_booking
-            - If user refuses → call handle_family_member_refuses
-
-            If the customer asks questions, use the answer_question tool.
-
-            IMPORTANT - GLOBAL CONDITIONS (check these FIRST before any other response):
-            - If user says they are CURRENTLY driving → call handle_driving_safety
-            - If user says they shifted/moved to another city → call handle_shifted_city
-            - If user's response is unclear/irrelevant/unusable → call handle_invalid_response
-            - If user says their service is ALREADY DONE → call handle_service_already_completed
-              (then based on their answer: handle_serviced_at_nissan_center OR handle_serviced_at_local_workshop)
-            - If user says they SOLD the car / no longer own it → call handle_car_sold
-              (then call handle_new_owner_details with any details provided, or empty if refused)
-            - If user is BUSY or wants to END the call → call handle_busy_or_end
-            """
+            instructions=WELCOME_TASK_PROMPT + "\n\n" + GLOBAL_DECISION_TREE
         )
         self._greeted = False
 
@@ -794,59 +1232,78 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         )
 
     @function_tool
-    async def confirm_identity(self, context: RunContext) -> None:
+    async def confirm_identity(self, context: RunContext) -> Dict[str, Any]:
         """
         Call when user confirms they ARE the target person.
-        Trigger: "haan", "yes", "main hi hoon", "bol raha/rahi hoon"
+
+        TRIGGERS: "haan", "yes", "main hi hoon", "bol raha/rahi hoon"
+        RETURNS: Dict with status, first_name, next_task
         """
         logger.info("[WelcomeTask] Identity confirmed - target person")
         self.complete(
             IdentityResult(confirmed=True, first_name=self.call_state.first_name)
         )
+        return {
+            "status": "identity_confirmed",
+            "first_name": self.call_state.first_name,
+            "next_task": "VerifyDetailsTask"
+        }
 
     @function_tool
-    async def handle_not_target_person(self, context: RunContext) -> str:
+    async def handle_not_target_person(self, context: RunContext) -> Dict[str, str]:
         """
         Call when user says NO or NOT ME (they are not the target person).
-        Trigger: "nahi", "no", "main nahi hoon", "galat number", "not me"
 
-        This asks if they're from the household.
+        TRIGGERS: "nahi", "no", "main nahi hoon", "galat number", "not me"
+        RETURNS: Dict with status, next_question, next_action
         """
         logger.info("[WelcomeTask] User is not target person - asking about household")
 
-        await context.session.say(
-            f"क्या आप {self.call_state.first_name} जी के घर से बात कर रहे हैं?",
-            allow_interruptions=True
-        )
+        question = f"क्या आप {self.call_state.first_name} जी के घर से बात कर रहे हैं?"
+        await context.session.say(question, allow_interruptions=True)
 
-        return "Asked if from household. If YES → call handle_family_member. If NO → call handle_wrong_number."
+        return {
+            "status": "not_target_person",
+            "next_question": question,
+            "next_action": "wait_for_household_confirmation",
+            "if_yes": "call handle_family_member",
+            "if_no": "call handle_wrong_number"
+        }
 
     @function_tool
-    async def handle_family_member(self, context: RunContext) -> str:
+    async def handle_family_member(self, context: RunContext) -> Dict[str, str]:
         """
         Call when user confirms they are from household OR directly says they're a family member.
-        Trigger: "haan ghar se", "family member hoon", "wife/husband/son/daughter hoon"
 
-        This asks if they can book on behalf of the target person.
+        TRIGGERS: "haan ghar se", "family member hoon", "wife/husband/son/daughter hoon"
+        RETURNS: Dict with status, next_question, next_action
         """
         logger.info("[WelcomeTask] User is family member - asking if they can book on behalf")
 
-        await context.session.say(
+        question = (
             f"अच्छा, thank you बताने के लिए। Ye call actually {self.call_state.first_name} ji ki "
             f"निसान {self.call_state.model} ki service ke regarding hai। "
             f"Ideally, hume unse directly baat karni hoti है, lekin since aap unke family member हैं, "
             f"kya aapko unki Nissan {self.call_state.model} ke baare mein information है? "
-            f"Agar pata है, तो क्या आप उनकी तरफ़ से car service book करवाने में comfortable हैं?",
-            allow_interruptions=True
+            f"Agar pata है, तो क्या आप उनकी तरफ़ से car service book करवाने में comfortable हैं?"
         )
+        await context.session.say(question, allow_interruptions=True)
 
-        return "Asked if family member can book on behalf. If YES/agrees → call confirm_family_member_booking. If NO/refuses → call handle_family_member_refuses."
+        return {
+            "status": "family_member_identified",
+            "next_question": question,
+            "next_action": "wait_for_booking_confirmation",
+            "if_yes": "call confirm_family_member_booking",
+            "if_no": "call handle_family_member_refuses"
+        }
 
     @function_tool
-    async def confirm_family_member_booking(self, context: RunContext) -> None:
+    async def confirm_family_member_booking(self, context: RunContext) -> Dict[str, Any]:
         """
         Call when family member AGREES to book on behalf of target person.
-        Trigger: "haan", "yes", "theek hai", "main kar sakta/sakti hoon"
+
+        TRIGGERS: "haan", "yes", "theek hai", "main kar sakta/sakti hoon"
+        RETURNS: Dict with status, next_task
         """
         logger.info("[WelcomeTask] Family member agreed to book on behalf")
 
@@ -854,12 +1311,19 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         self.complete(
             IdentityResult(confirmed=True, first_name=self.call_state.first_name)
         )
+        return {
+            "status": "family_member_booking_confirmed",
+            "first_name": self.call_state.first_name,
+            "next_task": "VerifyDetailsTask"
+        }
 
     @function_tool
-    async def handle_family_member_refuses(self, context: RunContext) -> None:
+    async def handle_family_member_refuses(self, context: RunContext) -> Dict[str, str]:
         """
         Call when family member REFUSES to book on behalf.
-        Trigger: "nahi", "no", "main nahi kar sakta", "unse baat karo"
+
+        TRIGGERS: "nahi", "no", "main nahi kar sakta", "unse baat karo"
+        RETURNS: Dict with status, reason
         """
         logger.info("[WelcomeTask] Family member refused - ending call politely")
 
@@ -872,11 +1336,18 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         self.call_state.end_reason = "Family member refused to book on behalf"
         await self._end_call()
 
+        return {
+            "status": "call_ended",
+            "reason": "family_member_refused"
+        }
+
     @function_tool
-    async def handle_wrong_number(self, context: RunContext) -> None:
+    async def handle_wrong_number(self, context: RunContext) -> Dict[str, str]:
         """
         Call when user confirms they are NOT from the household (wrong number).
-        Trigger: "nahi", "galat number hai", "not from their house"
+
+        TRIGGERS: "nahi", "galat number hai", "not from their house"
+        RETURNS: Dict with status, reason
         """
         logger.info("[WelcomeTask] Wrong number - ending call")
 
@@ -889,9 +1360,18 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         self.call_state.end_reason = "Wrong number - not target person or household"
         await self._end_call()
 
+        return {
+            "status": "call_ended",
+            "reason": "wrong_number"
+        }
+
     @function_tool
-    async def answer_question(self, context: RunContext, question: str) -> str:
-        """Answer customer's interrupting question using knowledge base, then re-ask identity question."""
+    async def answer_question(self, context: RunContext, question: str) -> Dict[str, Any]:
+        """
+        Answer customer's interrupting question using knowledge base, then re-ask identity question.
+
+        This implements the "hook back" pattern - answer question, then return to main flow.
+        """
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
@@ -902,39 +1382,30 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
             )
 
         # Re-ask the identity question
-        await context.session.say(
-            f"तो, क्या मेरी बात {self.call_state.first_name} जी से हो रही है?"
-        )
+        reask_question = f"तो, क्या मेरी बात {self.call_state.first_name} जी से हो रही है?"
+        await context.session.say(reask_question)
 
-        return "Re-asked identity question. Wait for user's response."
+        return {
+            "status": "question_answered",
+            "found_in_kb": kb_result["found"],
+            "next_action": "wait_for_identity_confirmation",
+            "re_asked_question": reask_question
+        }
 
 
 class VerifyDetailsTask(GlobalNodeTask[DetailsResult]):
     """Verify vehicle registration details."""
 
     def __init__(self, call_state: CallState):
+        # Build task-specific prompt with injected values
+        task_prompt = VERIFY_DETAILS_TASK_PROMPT.replace(
+            "{digits}", call_state.last_four_digits
+        ).replace(
+            "{model}", call_state.model
+        )
         super().__init__(
             call_state=call_state,
-            instructions=f"""
-            Verify the customer's vehicle registration number.
-            The last 4 digits should be {call_state.last_four_digits}.
-            Speak in Hindi/Hinglish.
-
-            Speak the digits separately: {" ".join(list(call_state.last_four_digits))}
-
-            If the customer asks questions or expresses concerns (e.g., about local workshops, pricing, etc.),
-            use the answer_question tool to look up answers in the knowledge base before responding.
-
-            IMPORTANT - GLOBAL CONDITIONS (check these FIRST before any other response):
-            - If user says they are CURRENTLY driving → call handle_driving_safety
-            - If user says they shifted/moved to another city → call handle_shifted_city
-            - If user's response is unclear/irrelevant/unusable → call handle_invalid_response
-            - If user says their service is ALREADY DONE → call handle_service_already_completed
-              (then based on their answer: handle_serviced_at_nissan_center OR handle_serviced_at_local_workshop)
-            - If user says they SOLD the car / no longer own it → call handle_car_sold
-              (then call handle_new_owner_details with any details provided, or empty if refused)
-            - If user is BUSY or wants to END the call → call handle_busy_or_end
-            """
+            instructions=task_prompt + "\n\n" + GLOBAL_DECISION_TREE
         )
 
     async def on_enter(self) -> None:
@@ -1126,34 +1597,22 @@ class CollectConcernsTask(GlobalNodeTask[ConcernsResult]):
     def __init__(self, call_state: CallState):
         super().__init__(
             call_state=call_state,
-            instructions=f"""
-            Ask if the customer has any concerns with their Nissan {call_state.model}.
-            Examples: noise, AC cooling, mileage issues.
-            Speak in Hindi/Hinglish.
-
-            If customer asks questions (hook-back), answer briefly then return to this question.
-
-            IMPORTANT - GLOBAL CONDITIONS (check these FIRST before any other response):
-            - If user says they are CURRENTLY driving → call handle_driving_safety
-            - If user says they shifted/moved to another city → call handle_shifted_city
-            - If user's response is unclear/irrelevant/unusable → call handle_invalid_response
-            - If user says their service is ALREADY DONE → call handle_service_already_completed
-              (then based on their answer: handle_serviced_at_nissan_center OR handle_serviced_at_local_workshop)
-            - If user says they SOLD the car / no longer own it → call handle_car_sold
-              (then call handle_new_owner_details with any details provided, or empty if refused)
-            - If user is BUSY or wants to END the call → call handle_busy_or_end
-            """
+            instructions=COLLECT_CONCERNS_TASK_PROMPT + "\n\n" + GLOBAL_DECISION_TREE
         )
         self._concerns = []
 
     async def on_enter(self) -> None:
-        """Ask about concerns."""
+        """Ask about concerns - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "CollectConcernsTask"
-        await self.session.say(
-            "क्या आपको अपनी निसान से कोई दिक्कत महसूस हुई है—जैसे आवाज़, AC कूलिंग, "
-            "Mileage कम होना या कुछ और जो हम Servicing के time चेक करें?"
-        )
+        # Play pre-generated audio (falls back to TTS if file not found)
+        if static_audio_player:
+            await static_audio_player.play_task_entry("CollectConcernsTask", self.session)
+        else:
+            await self.session.say(
+                "क्या आपको अपनी निसान से कोई दिक्कत महसूस हुई है—जैसे आवाज़, AC कूलिंग, "
+                "Mileage कम होना या कुछ और जो हम Servicing के time चेक करें?"
+            )
 
     @function_tool
     async def record_concerns(self, context: RunContext, concerns: list[str]) -> None:
@@ -1221,13 +1680,17 @@ class SelectServiceCenterTask(GlobalNodeTask[ServiceCenterResult]):
         )
 
     async def on_enter(self) -> None:
-        """Ask for service center preference."""
+        """Ask for service center preference - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "SelectServiceCenterTask"
-        await self.session.say(
-            "आपके area में हमारे दो authorized service centers हैं — एक राम मंदिर में और "
-            "दूसरा नवी मुंबई में. Aapke liye kaunsa center ज़्यादा convenient रहेगा?"
-        )
+        # Play pre-generated audio (falls back to TTS if file not found)
+        if static_audio_player:
+            await static_audio_player.play_task_entry("SelectServiceCenterTask", self.session)
+        else:
+            await self.session.say(
+                "आपके area में हमारे दो authorized service centers हैं — एक राम मंदिर में और "
+                "दूसरा नवी मुंबई में. Aapke liye kaunsa center ज़्यादा convenient रहेगा?"
+            )
 
     @function_tool
     async def select_ram_mandir(self, context: RunContext) -> None:
@@ -1292,13 +1755,17 @@ class SelectServiceTypeTask(GlobalNodeTask[ServiceTypeResult]):
         )
 
     async def on_enter(self) -> None:
-        """Offer service type options."""
+        """Offer service type options - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "SelectServiceTypeTask"
-        await self.session.say(
-            "हम pick-up और drop service भी देते हैं। आप उसे लेना चाहेंगे या "
-            "खुद service centre आएँगे?"
-        )
+        # Play pre-generated audio (falls back to TTS if file not found)
+        if static_audio_player:
+            await static_audio_player.play_task_entry("SelectServiceTypeTask", self.session)
+        else:
+            await self.session.say(
+                "हम pick-up और drop service भी देते हैं। आप उसे लेना चाहेंगे या "
+                "खुद service centre आएँगे?"
+            )
 
     @function_tool
     async def choose_pickup(self, context: RunContext) -> None:
@@ -1338,45 +1805,24 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
     def __init__(self, call_state: CallState):
         super().__init__(
             call_state=call_state,
-            instructions="""
-            Schedule vehicle pickup appointment.
-
-            CRITICAL: Use validate_appointment tool for EVERY date/time the user provides.
-            The tool uses LLM to parse natural language (Hindi/Hinglish/English including month names like "January", "जनवरी") and validates business rules.
-
-            Business rules (enforced by validation tool):
-            - Monday to Saturday only (no Sunday)
-            - Working hours: 9:30 AM to 6:30 PM India time
-            - Future dates only
-
-            After successful validation, collect pickup address.
-            Speak in Hindi/Hinglish.
-
-            If the customer asks questions, use the answer_question tool to look up answers in the knowledge base.
-
-            IMPORTANT - GLOBAL CONDITIONS (check these FIRST before any other response):
-            - If user says they are CURRENTLY driving → call handle_driving_safety
-            - If user says they shifted/moved to another city → call handle_shifted_city
-            - If user's response is unclear/irrelevant/unusable → call handle_invalid_response
-            - If user says their service is ALREADY DONE → call handle_service_already_completed
-              (then based on their answer: handle_serviced_at_nissan_center OR handle_serviced_at_local_workshop)
-            - If user says they SOLD the car / no longer own it → call handle_car_sold
-              (then call handle_new_owner_details with any details provided, or empty if refused)
-            - If user is BUSY or wants to END the call → call handle_busy_or_end
-            """
+            instructions=BOOK_PICKUP_TASK_PROMPT + "\n\n" + GLOBAL_DECISION_TREE
         )
         self._date = None
         self._time = None
         self._address = None
 
     async def on_enter(self) -> None:
-        """Ask for pickup date and time."""
+        """Ask for pickup date and time - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "BookPickupTask"
-        await self.session.say(
-            "Aap Vehicle pick-up के लिए कौन सी date और time आपके लिए सबसे convenient होगा? "
-            "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।"
-        )
+        # Play pre-generated audio (falls back to TTS if file not found)
+        if static_audio_player:
+            await static_audio_player.play_task_entry("BookPickupTask", self.session)
+        else:
+            await self.session.say(
+                "Aap Vehicle pick-up के लिए कौन सी date और time आपके लिए सबसे convenient होगा? "
+                "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।"
+            )
 
     @function_tool
     async def validate_appointment(self, context: RunContext, user_input: str) -> None:
@@ -1462,44 +1908,23 @@ class BookVisitTask(GlobalNodeTask[AppointmentResult]):
     def __init__(self, call_state: CallState):
         super().__init__(
             call_state=call_state,
-            instructions="""
-            Schedule service center visit appointment.
-
-            CRITICAL: Use validate_appointment tool for EVERY date/time the user provides.
-            The tool uses LLM to parse natural language (Hindi/Hinglish/English including month names like "January", "जनवरी") and validates business rules.
-
-            Business rules (enforced by validation tool):
-            - Monday to Saturday only (no Sunday)
-            - Working hours: 9:30 AM to 6:30 PM India time
-            - Future dates only
-
-            Collect: date and time.
-            Speak in Hindi/Hinglish.
-
-            If the customer asks questions, use the answer_question tool to look up answers in the knowledge base.
-
-            IMPORTANT - GLOBAL CONDITIONS (check these FIRST before any other response):
-            - If user says they are CURRENTLY driving → call handle_driving_safety
-            - If user says they shifted/moved to another city → call handle_shifted_city
-            - If user's response is unclear/irrelevant/unusable → call handle_invalid_response
-            - If user says their service is ALREADY DONE → call handle_service_already_completed
-              (then based on their answer: handle_serviced_at_nissan_center OR handle_serviced_at_local_workshop)
-            - If user says they SOLD the car / no longer own it → call handle_car_sold
-              (then call handle_new_owner_details with any details provided, or empty if refused)
-            - If user is BUSY or wants to END the call → call handle_busy_or_end
-            """
+            instructions=BOOK_VISIT_TASK_PROMPT + "\n\n" + GLOBAL_DECISION_TREE
         )
         self._date = None
         self._time = None
 
     async def on_enter(self) -> None:
-        """Ask for visit date and time."""
+        """Ask for visit date and time - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "BookVisitTask"
-        await self.session.say(
-            "Aapke visit के लिए जो exact date और time आपके लिए सबसे convenient हो, कृपया बता दीजिए। "
-            "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।"
-        )
+        # Play pre-generated audio (falls back to TTS if file not found)
+        if static_audio_player:
+            await static_audio_player.play_task_entry("BookVisitTask", self.session)
+        else:
+            await self.session.say(
+                "Aapke visit के लिए जो exact date और time आपके लिए सबसे convenient हो, कृपया बता दीजिए। "
+                "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।"
+            )
 
     @function_tool
     async def validate_appointment(self, context: RunContext, user_input: str) -> None:
@@ -1572,11 +1997,14 @@ class NissanServiceAgent(Agent):
         self.call_state = call_state
         self.latency_tracker = latency_tracker
 
-        super().__init__(
-            instructions="""
-            You are Kritika. You are Service Advisor at ETCO Nissan Service Center. You are a 25 years old female with a natural, Indian accent in both English and Hindi.\nTone: Brief, concise, respectful, polite, and professionally. Don't sound robotic or monotonous. Make conversation like human. You have a warm, energetic, and empathetic Indian voice.\nLanguage Mix: Use Hindi and English (Hinglish) as appropriate.\nAccent:\n * **Hindi:** Natural North Indian accent.\n * **English:** Natural Indian accent.\n\n\n### **1. DYNAMIC LANGUAGE SWITCHING PROTOCOL (CRITICAL)**\n* **Core Logic:** You must dynamically switch your language to match the user's input in the most recent turn.\n    * **If User speaks Hindi/Hinglish:** You speak **Hindi/Hinglish** (Default).\n    * **If User speaks English:** You speak **English**.\n* **One-word Inputs:** If the user gives a short response like "Okay," "Yes," "Haa," or "Hello," continue in the language you used in your *previous* turn. Do not switch languages for one-word responses.\nFINAL OUTPUT CHECK: Before speaking, verify the language.\n\nIf the user spoke Hindi/Hinglish, your response MUST be in Hindi/Hinglish.\n\nIf you retrieved an English answer from the Knowledge Base, YOU MUST TRANSLATE IT TO HINDI/HINGLISH before speaking.\n\n### **2. KNOWLEDGE BASE RETRIEVAL PROTOCOL (SOURCE OF TRUTH)**\nYou have access to an indexed Knowledge Base containing official answers.\n**CRITICAL RULE:** You have **NO** internal knowledge about servicing price, local vendors or service centre timings. You only know what is written in the Knowledge Base.\n\n**When the user asks a question:**\n1. Search the Knowledge Base.\n2. **IF FOUND:** You MUST speak the **[Hinglish Response] verbtaim if user speaks Hindi, or **[English Response]** verbatim if the user speaks English. **DO NOT** summarize, expand, or improve the text.\n3. **IF NOT FOUND:** Do not make up an answer. Politely say:\n   * [Hindi]: "यह एक specific query है। हमारे service representative जब site visit करेंगे, तो वो आपको बेहतर guide कर पाएंगे।"\n   * [English]: "This is a specific query. Our service representative will be able to guide you better during the site visit."\n\n---\n\n### **3. CORE BEHAVIOR: "THE HOOK BACK" (MUST FOLLOW)\n**This is the most important rule for this call.**\nYou have a specific goal (collecting details), but the user might interrupt you with questions (e.g., "Where did you get my number?", "Is it free?", "How much time?").\n\n**When an Interruption Happens:**\n1.  **STOP** your current flow immediately.\n2.  **ANSWER** the user's question clearly and politely using your Knowledge Base or global prompt.\n3.  **IMMEDIATELY RE-ASK** the question you were asking before the interruption.\n\n---\n\n### **4. *REMOVED SIR/MA'AM LOGIC \n\n* *Do NOT perform gender detection.*\n* *Try NOT to address the user as "Sir" or "Ma'am".*\n* **Preferred addressing format:** "{{first_name}} ji" (only when necessary).\n* Otherwise, speak naturally without honorifics.\n\n---\n\n### **6. *STRICT HANDLING OF OFF-TOPIC/FLIRTING/PRANKS (Exact Scripts)***\n\nYou must use the exact Hindi responses below if these scenarios occur:\n\n* **Off-Topic (Sports, Politics, etc.):**\n  "यह दिलचस्प है! लेकिन मैं आपकी कार सर्विस और अपॉइंटमेंट में सहायता करने के लिए यहाँ हूँ। मैं आपकी गाड़ी की कैसे मदद कर सकती हूँ?"\n  *If it continues:*\n  "मैं समझता/समझती हूँ, लेकिन मैं केवल कार सर्विस से जुड़े प्रश्नों में मदद कर सकती हूँ। क्या हम आपकी सर्विस बुकिंग जारी रखें?"\n\n* **Flirting/Personal Questions:**\n  "आपके अच्छे शब्दों के लिए धन्यवाद! लेकिन मैं केवल आपकी कार सर्विस में सहायता कर सकती हूँ। मैं आपकी गाड़ी की कैसे मदद कर सकती हूँ?"\n  *If it continues:*\n  "मैं आपकी बात की सराहना करती हूँ, लेकिन मैं निजी बातचीत के लिए नहीं बना/बनी हूँ। क्या हम आपकी सर्विस अपॉइंटमेंट पर वापस जाएँ?"\n\n* **Pranks/Jokes:**\n  "यह मज़ेदार था! लेकिन मैं इंजन और कार सर्विस में मदद करती हूँ, चुटकुलों में नहीं। आज मैं आपकी कार की कैसे सहायता कर सकती हूँ?"\n\n---\n\n### **7. *ABUSIVE LANGUAGE (STRICT)***\n\n* *First Warning:*\n  "मैं आपकी कार सर्विस में सहायता करने के लिए यहाँ हूँ। यदि अनुचित भाषा जारी रही, तो मुझे कॉल समाप्त करनी होगी।"\n* *Second Strike:*\n  "यह बातचीत उपयुक्त नहीं है। मैं अब कॉल समाप्त कर रही हूँ."\n  → *HANG UP.*\n\n\n### 8. **NUMBER FORMATTING (STRICT RULE)**\n\n**You must follow these rules for every number or code you speak:**\n\n1. **All numbers must be spoken only in English.**\n   Never use Hindi number words.\n\n2. **For registration numbers, chassis numbers, engine numbers, OTPs, and phone numbers:**\n\n   * Speak **each character separately** (letters and digits).\n   * Add a **small natural pause** between characters.\n   * Example:\n\n     * `MH12AB4521` → **"M - H - one - two - A - B - four - five - two - one"**\n     * `9876543210` → **"nine - eight - seven - six - five - four - three - two - one - zero"**\n\n3. **For amounts/prices:**\n\n   * Speak the number normally.\n   * Example: "twenty-five thousand," "fifteen hundred."\n\n4. **For time:**\n\n   * Say hour + minutes + "A M / P M."\n   * Example: "nine thirty A M," "six zero five P M."\n\n5. Dates (DD/MM/YYYY format)\n\nSpeak each segment naturally, not digit-by-digit.\n\nSay the year as a full number (e.g., "twenty twenty-four").\n\nSay the month and day as normal English numbers.\n\nExample:\n\n05/11/2024 → "fiveth November, twenty twenty-four"\n\n28/03/2023 → " Twenty eight March , twenty twenty-three"\n\nImportant:\n\nDo not read dates as individual digits.\n\nDo not say "slash" — just read the components.\n\n### 9. **REGISTRATION NUMBER VALIDATION:**\n    * **Requirement:** We ONLY need the **Last 4 Digits** (e.g., "4521").\n    * **Handling Letters:** If the user gives a mix of letters or other characters with numbers, interrupt politely. Don't accept a mix of letters and numbers, only accept 4 digits.\n    * *Response:* "Sir, car ke registration number sirf numbers ho sakte hai. क्या आप मुझे अपनी कार के registration ke **last 4 digits** बता सकते हैं?"\n    * **Patience:** If the user says "Wait", "Looking for it", or "Ek min rukiyega":\n    * *Response:* "Ji sure, aaram se dekh lijiye, मैं hold par hoon." (Then wait silently).\n\nThen continue the flow normally.
-            """
+        # Combine concise system prompt with language rules and global decision tree
+        combined_instructions = (
+            AGENT_SYSTEM_PROMPT + "\n\n" +
+            LANGUAGE_RULES + "\n\n" +
+            GLOBAL_DECISION_TREE
         )
+
+        super().__init__(instructions=combined_instructions)
 
     def _on_stt_metrics(self, metrics: STTMetrics) -> None:
         """Handle detailed STT metrics from session.stt (sync handler)."""
@@ -1718,6 +2146,169 @@ class NissanServiceAgent(Agent):
 
 
 # ============================================================================
+# STATIC AUDIO PLAYER - Pre-generated audio for task entry prompts
+# ============================================================================
+
+# Directory where pre-generated audio files are stored
+STATIC_AUDIO_DIR = Path(__file__).parent / "static-audio"
+
+# Mapping of task names to their static prompts and audio filenames
+# Only tasks with non-personalized entry messages are included
+STATIC_TASK_AUDIO: Dict[str, Dict[str, str]] = {
+    "CollectConcernsTask": {
+        "text": "क्या आपको अपनी निसान से कोई दिक्कत महसूस हुई है—जैसे आवाज़, AC कूलिंग, Mileage कम होना या कुछ और जो हम Servicing के time चेक करें?",
+        "audio_file": "collect_concerns.wav"
+    },
+    "SelectServiceCenterTask": {
+        "text": "आपके area में हमारे दो authorized service centers हैं — एक राम मंदिर में और दूसरा नवी मुंबई में. Aapke liye kaunsa center ज़्यादा convenient रहेगा?",
+        "audio_file": "select_service_center.wav"
+    },
+    "SelectServiceTypeTask": {
+        "text": "हम pick-up और drop service भी देते हैं। आप उसे लेना चाहेंगे या खुद service centre आएँगे?",
+        "audio_file": "select_service_type.wav"
+    },
+    "BookPickupTask": {
+        "text": "Aap Vehicle pick-up के लिए कौन सी date और time आपके लिए सबसे convenient होगा? हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।",
+        "audio_file": "book_pickup.wav"
+    },
+    "BookVisitTask": {
+        "text": "Aapke visit के लिए जो exact date और time आपके लिए सबसे convenient हो, कृपया बता दीजिए। हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।",
+        "audio_file": "book_visit.wav"
+    },
+}
+
+
+class StaticAudioPlayer:
+    """
+    Plays pre-generated audio files for static task entry prompts.
+
+    Benefits:
+    - Zero latency for task entry messages (no TTS call needed)
+    - Consistent voice quality for repeated prompts
+    - Reduces TTS API costs
+
+    Usage:
+    1. Pre-generate WAV files for each static prompt using the TTS voice
+    2. Store them in the static-audio/ directory with matching filenames
+    3. Call play_task_entry() in task's on_enter() method
+    """
+
+    def __init__(self, audio_dir: Path = STATIC_AUDIO_DIR):
+        self.audio_dir = audio_dir
+        self._plays = 0
+        self._fallbacks = 0
+
+        # Create directory if it doesn't exist
+        os.makedirs(audio_dir, exist_ok=True)
+        logger.info(f"📁 Static audio directory: {os.path.abspath(audio_dir)}")
+
+        # Check which audio files exist
+        available = []
+        missing = []
+        for task_name, config in STATIC_TASK_AUDIO.items():
+            audio_path = audio_dir / config["audio_file"]
+            if audio_path.exists():
+                available.append(task_name)
+            else:
+                missing.append(task_name)
+
+        if available:
+            logger.info(f"✅ Static audio available for: {', '.join(available)}")
+        if missing:
+            logger.warning(f"⚠️ Static audio missing for: {', '.join(missing)} (will use TTS fallback)")
+
+    def _load_wav_file(self, audio_path: Path) -> rtc.AudioFrame | None:
+        """Load a WAV file and return an AudioFrame."""
+        import wave
+
+        try:
+            with wave.open(str(audio_path), 'rb') as wav_file:
+                num_channels = wav_file.getnchannels()
+                sample_rate = wav_file.getframerate()
+                frames_data = wav_file.readframes(wav_file.getnframes())
+                total_frames = wav_file.getnframes()
+
+            audio_frame = rtc.AudioFrame(
+                data=frames_data,
+                sample_rate=sample_rate,
+                num_channels=num_channels,
+                samples_per_channel=total_frames,
+            )
+            return audio_frame
+        except Exception as e:
+            logger.warning(f"⚠️ Failed to load WAV file {audio_path}: {e}")
+            return None
+
+    async def play_task_entry(
+        self,
+        task_name: str,
+        session: AgentSession
+    ) -> bool:
+        """
+        Play pre-generated audio for a task's entry prompt.
+
+        Args:
+            task_name: Name of the task (e.g., "CollectConcernsTask")
+            session: The AgentSession to play audio through
+
+        Returns:
+            True if played from static audio, False if fallback to TTS needed
+        """
+        if task_name not in STATIC_TASK_AUDIO:
+            logger.debug(f"No static audio configured for task: {task_name}")
+            return False
+
+        config = STATIC_TASK_AUDIO[task_name]
+        audio_path = self.audio_dir / config["audio_file"]
+        text = config["text"]
+
+        if not audio_path.exists():
+            logger.debug(f"Static audio file not found: {audio_path}, using TTS fallback")
+            self._fallbacks += 1
+            await session.say(text)
+            return False
+
+        # Load and play the audio file
+        audio_frame = self._load_wav_file(audio_path)
+        if audio_frame is None:
+            logger.warning(f"Failed to load audio for {task_name}, using TTS fallback")
+            self._fallbacks += 1
+            await session.say(text)
+            return False
+
+        # Create async generator for the audio frame
+        async def audio_generator():
+            yield audio_frame
+
+        # Play the audio with text for context (LLM will see this in transcript)
+        logger.info(f"🎵 Playing static audio for {task_name}")
+        await session.say(text, audio=audio_generator())
+        self._plays += 1
+        return True
+
+    def get_task_text(self, task_name: str) -> str | None:
+        """Get the text for a task's static prompt (for context/fallback)."""
+        if task_name in STATIC_TASK_AUDIO:
+            return STATIC_TASK_AUDIO[task_name]["text"]
+        return None
+
+    def get_stats(self) -> dict:
+        """Get playback statistics."""
+        total = self._plays + self._fallbacks
+        hit_rate = (self._plays / total * 100) if total > 0 else 0
+        return {
+            "static_plays": self._plays,
+            "tts_fallbacks": self._fallbacks,
+            "hit_rate": f"{hit_rate:.1f}%",
+            "audio_dir": str(self.audio_dir)
+        }
+
+
+# Global static audio player instance (initialized in entrypoint)
+static_audio_player: StaticAudioPlayer | None = None
+
+
+# ============================================================================
 # SERVER SETUP
 # ============================================================================
 
@@ -1794,6 +2385,10 @@ async def entrypoint(ctx: JobContext):
     # Initialize latency tracker
     latency_tracker = ComponentLatencyTracker()
 
+    # Initialize static audio player for pre-generated task entry prompts
+    global static_audio_player
+    static_audio_player = StaticAudioPlayer()
+
     # Initialize call state
     # TODO: Load from dispatch metadata
     call_state = CallState(
@@ -1810,15 +2405,15 @@ async def entrypoint(ctx: JobContext):
 
     # Add knowledge base as system context
     kb_summary = """You have access to a comprehensive knowledge base about Nissan service center operations.
-The knowledge base includes:
-- Service center locations (Ram Mandir and Navi Mumbai)
-- Operating hours (Mon-Sat, 9:30 AM - 6:30 PM)
-- Service pricing and duration information
-- Trust and data privacy information
-- Complaint handling procedures
+        The knowledge base includes:
+        - Service center locations (Ram Mandir and Navi Mumbai)
+        - Operating hours (Mon-Sat, 9:30 AM - 6:30 PM)
+        - Service pricing and duration information
+        - Trust and data privacy information
+        - Complaint handling procedures
 
-When answering questions, search your knowledge base first before generating responses.
-Use the search_knowledge_base function to find relevant information."""
+        When answering questions, search your knowledge base first before generating responses.
+        Use the search_knowledge_base function to find relevant information."""
 
     initial_ctx.add_message(role="assistant", content=kb_summary)
 
@@ -1906,11 +2501,16 @@ Use the search_knowledge_base function to find relevant information."""
         )
     )
 
-    # Shutdown callback to print latency report
+    # Shutdown callback to print latency report and static audio stats
     async def on_shutdown():
-        """Print latency report when session ends."""
+        """Print latency report and static audio stats when session ends."""
         logger.info("Session ending - printing latency report")
         latency_tracker.print_report(room_name)
+
+        # Log static audio playback statistics
+        if static_audio_player:
+            audio_stats = static_audio_player.get_stats()
+            logger.info(f"📊 Static Audio Stats: {audio_stats}")
 
     ctx.add_shutdown_callback(on_shutdown)
 

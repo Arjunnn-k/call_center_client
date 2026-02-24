@@ -36,7 +36,7 @@ async def main():
     load_dotenv(dotenv_path=".env.local")
     livekit_api = api.LiveKitAPI()
     metadata = {
-        "phone_number": "11249358214529",
+        "phone_number": "918770860902",
         "dial_info": {
             "name": "Hitesh",
             "gender": "male"
@@ -48,8 +48,8 @@ async def main():
     }
 
     request = CreateSIPParticipantRequest(
-        sip_trunk_id="ST_dhX7ztXAyskV",
-        sip_call_to="11249358214529",
+        sip_trunk_id="ST_begarPjbrgnR", ST_begarPjbrgnR # ST_dhX7ztXAyskV
+        sip_call_to="918770860902",
         room_name="call-9358214529",
         participant_identity="call-9358214529",
         participant_name="9358214529",

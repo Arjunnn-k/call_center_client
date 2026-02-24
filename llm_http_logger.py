@@ -28,13 +28,13 @@ LLM_HTTP_LOG_DIR = os.path.abspath(base_dir)
 try:
     os.makedirs(LLM_HTTP_LOG_DIR, exist_ok=True)
 except OSError as e:
-    print(f"[LLM-INIT] Failed to create log dir {LLM_HTTP_LOG_DIR}: {e}")
+    # print(f"[LLM-INIT] Failed to create log dir {LLM_HTTP_LOG_DIR}: {e}")  # DISABLED: Verbose logging
     fallback = os.path.join(tempfile.gettempdir(), "llm_http_logs")
-    print(f"[LLM-INIT] Falling back to temp dir: {fallback}")
+    # print(f"[LLM-INIT] Falling back to temp dir: {fallback}")  # DISABLED: Verbose logging
     LLM_HTTP_LOG_DIR = fallback
     os.makedirs(LLM_HTTP_LOG_DIR, exist_ok=True)
 
-print(f"[LLM-INIT] HTTP logs will be written under: {LLM_HTTP_LOG_DIR}")
+# print(f"[LLM-INIT] HTTP logs will be written under: {LLM_HTTP_LOG_DIR}")  # DISABLED: Verbose logging
 
 
 def _now_ms() -> int:
@@ -62,12 +62,12 @@ def _log_jsonl(record: dict):
             return str(o)
 
         # Debug: show where we are writing
-        print(f"[LLM-FILE-LOG] writing record to {fname}")
+        # print(f"[LLM-FILE-LOG] writing record to {fname}")  # DISABLED: Verbose logging
         with open(fname, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False, default=_default) + "\n")
     except Exception as e:
         # Last-resort: don't break the call if logging fails
-        print(f"[LLM-FILE-LOG-ERROR] {e}")
+        pass  # print(f"[LLM-FILE-LOG-ERROR] {e}")  # DISABLED: Verbose logging
 
 
 def append_log_record(tag: str, record: dict):
@@ -128,11 +128,11 @@ def export_logs_to_file(
             for log in logs:
                 f.write(json.dumps(log, ensure_ascii=False, default=str) + '\n')
 
-        print(f"[LLM-EXPORT] Exported {len(logs)} logs to {filename}")
+        # print(f"[LLM-EXPORT] Exported {len(logs)} logs to {filename}")  # DISABLED: Verbose logging
         return filename, len(logs)
 
     except Exception as e:
-        print(f"[LLM-EXPORT-ERROR] Failed to export logs: {e}")
+        # print(f"[LLM-EXPORT-ERROR] Failed to export logs: {e}")  # DISABLED: Verbose logging
         return None, 0
 
 
@@ -161,15 +161,17 @@ def compress_log_file(filepath: str) -> str:
         compressed_size = Path(compressed_path).stat().st_size
         ratio = (1 - compressed_size / original_size) * 100
 
-        print(f"[LLM-COMPRESS] {os.path.basename(filepath)} -> {os.path.basename(compressed_path)}")
-        print(f"  Original: {original_size:,} bytes")
-        print(f"  Compressed: {compressed_size:,} bytes")
-        print(f"  Saved: {ratio:.1f}%")
+        # DISABLED: Verbose logging
+        # print(f"[LLM-COMPRESS] {os.path.basename(filepath)} -> {os.path.basename(compressed_path)}")
+        # print(f"  Original: {original_size:,} bytes")
+        # print(f"  Compressed: {compressed_size:,} bytes")
+        # print(f"  Saved: {ratio:.1f}%")
 
         return compressed_path
 
     except Exception as e:
-        print(f"[LLM-COMPRESS-ERROR] {e}")
+        # print(f"[LLM-COMPRESS-ERROR] {e}")  # DISABLED: Verbose logging
+        pass
         return filepath  # Return original if compression fails
 
 
@@ -197,10 +199,10 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
                 body = body.decode("utf-8", errors="ignore")
         except Exception:
             body = "<unreadable body>"
-        print(
-            f"[LLM-HTTP-REQ] tag={tag} {request.method} {request.url}\n"
-            f"  body={_safe_truncate(str(body))}"
-        )
+        # print(
+        #     f"[LLM-HTTP-REQ] tag={tag} {request.method} {request.url}\n"
+        #     f"  body={_safe_truncate(str(body))}"
+        # )
 
     async def on_response(response: httpx.Response) -> None:
         # Don't eagerly read the body here to avoid interfering with streaming
@@ -256,10 +258,10 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
         append_log_record(tag, call_record)
 
         # Also optionally print a short line to terminal
-        print(
-            f"[LLM-CALL] tag={tag} req={request_id} "
-            f"payload={_safe_truncate(payload_json, 500)}"
-        )
+        # print(
+        #     f"[LLM-CALL] tag={tag} req={request_id} "
+        #     f"payload={_safe_truncate(payload_json, 500)}"
+        # )
 
         # Do the actual OpenAI streaming call
         stream = await orig_create(*args, **kwargs)
@@ -296,10 +298,10 @@ def make_logged_openai_client(tag: str) -> openai_sdk.AsyncClient:
                         }
                         append_log_record(tag, record)
 
-                        print(
-                            f"[LLM-CHUNK] tag={tag} req={request_id} "
-                            f"{_safe_truncate(json.dumps(raw, default=str), 200)}"
-                        )
+                        # print(
+                        #     f"[LLM-CHUNK] tag={tag} req={request_id} "
+                        #     f"{_safe_truncate(json.dumps(raw, default=str), 200)}"
+                        # )
 
                         yield chunk
 

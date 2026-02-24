@@ -36,9 +36,12 @@ async def main():
   )
 
   trunk = SIPOutboundTrunkInfo(
-    name="Elision without auth",
-    address="103.20.104.146:34222",
-    numbers=["917938311702"],
+    name="Plivo_91Wheels_Outbound",
+    address="21185822089420395.zt.plivo.com",
+    numbers=["+912268093535"],
+    auth_username="livekittrunk",
+    auth_password="Vansun@1234",
+    transport=SIPTransport.SIP_TRANSPORT_UDP,
   )
 
   request = CreateSIPOutboundTrunkRequest(

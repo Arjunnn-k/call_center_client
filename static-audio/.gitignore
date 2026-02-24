@@ -1,0 +1,9 @@
+# Ignore audio files (they should be generated locally or stored elsewhere)
+*.wav
+*.mp3
+*.ogg
+*.flac
+
+# But keep this directory
+!.gitignore
+!.gitkeep

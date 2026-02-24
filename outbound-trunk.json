@@ -1,9 +1,10 @@
 {
     "trunk": {
-      "name": "My outbound trunk 2",
-      "address": "110.227.250.148:3300",
-      "numbers": ["00919240918590"],
-      "authUsername": "49000",
-      "authPassword": "Wan!#1234549000"
+      "name": "Plivo_91Wheels_Outbound",
+      "address": "21185822089420395.zt.plivo.com",
+      "numbers": ["+912268093535"],
+      "authUsername": "livekittrunk",
+      "authPassword": "Vansun@1234",
+      "transport": "SIP_TRANSPORT_UDP"
     }
   }
