@@ -43,8 +43,20 @@ from tools import kb_lookup, validate_and_parse_appointment
 # from livekit.plugins import sounddevice
 from userdata import CallState
 
+# Streaming TTS with caching
+from streaming_tts import (
+    StreamingTTSEngine,
+    StreamingTTSWrapper,
+    ChunkAudioCache,
+    create_streaming_tts_engine,
+)
+
 logger = logging.getLogger("agent")
 load_dotenv(".env.local")
+
+
+# Global streaming TTS engine instance (initialized in entrypoint)
+streaming_tts_engine: Optional[StreamingTTSEngine] = None
 
 
 # ============================================================================
@@ -798,7 +810,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         """
         logger.info("[GlobalNode] DRIVING_SAFETY triggered")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Ok, safety first. मैं बाद में कॉल कर लूँगी। Take care!",
             allow_interruptions=False
         )
@@ -829,7 +842,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         """
         logger.info("[GlobalNode] USER_BUSY triggered")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Ok, कोई problem नहीं। Thank you for your time, have a great day ahead.",
             allow_interruptions=False
         )
@@ -861,7 +875,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         """
         logger.info("[GlobalNode] SHIFTED_CITY triggered")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Thank you बताने के लिए। Nissan service centres पूरे India में हैं। "
             "अपने नए city में centre ढूंढने के लिए official website visit करें। "
             "Thank you, have a great day!",
@@ -907,7 +922,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
             # End the call after 3+ invalid responses
             logger.info("[GlobalNode] 3+ invalid responses - ending call")
 
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "कोई बात नहीं — क्योंकि आपकी तरफ़ से proper response नहीं मिल रहा है, "
                 "मैं आपको बाद में call करूँगी। Thank you for your time — have a good day.",
                 allow_interruptions=False
@@ -955,7 +971,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
 
         self.call_state.service_already_completed = True
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "अच्छा! क्या मैं जान सकती हूँ कि servicing कहाँ से करवाई? "
             "Nissan authorized center से या local workshop से?",
             allow_interruptions=True
@@ -985,7 +1002,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         """
         logger.info("[GlobalNode] SERVICED_AT_NISSAN triggered")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Bahut accha! Thank you Nissan choose karne ke liye। "
             "Have a great day ahead!",
             allow_interruptions=False
@@ -1014,7 +1032,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         """
         logger.info("[GlobalNode] SERVICED_AT_LOCAL triggered")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Samajh gayi। Agar future mein authorized service chahiye, "
             "toh Nissan centers available hain। Thank you, have a great day!",
             allow_interruptions=False
@@ -1048,7 +1067,8 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         """
         logger.info("[GlobalNode] CAR_SOLD triggered")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Samajh gayi कि आपने car bech di है। "
             "Agar aap comfortable hain, toh naye owner ka naam aur number de sakte hain?",
             allow_interruptions=True
@@ -1082,13 +1102,15 @@ class GlobalNodeTask(AgentTask[T], Generic[T]):
         logger.info(f"[GlobalNode] NEW_OWNER_DETAILS: name={name}, contact={contact}")
 
         if name or contact:
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "Thank you info ke liye। Hum naye owner se contact karenge। "
                 "Have a great day!",
                 allow_interruptions=False
             )
         else:
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "Koi baat nahi। Thank you for your time, have a great day!",
                 allow_interruptions=False
             )
@@ -1226,7 +1248,8 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         # Track current task for global nodes
         self.call_state.current_task_id = "WelcomeTask"
         self._greeted = True
-        await self.session.say(
+        await agent_speak(
+            self.session,
             f"Hello. मेरा नाम कृतिका है और मैं एटको निसान सर्विस सेंटर से कॉल कर रही हूँ। "
             f"क्या मेरी बात {self.call_state.first_name} जी से हो रही है?"
         )
@@ -1260,7 +1283,7 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         logger.info("[WelcomeTask] User is not target person - asking about household")
 
         question = f"क्या आप {self.call_state.first_name} जी के घर से बात कर रहे हैं?"
-        await context.session.say(question, allow_interruptions=True)
+        await agent_speak(context.session, question, allow_interruptions=True)
 
         return {
             "status": "not_target_person",
@@ -1287,7 +1310,7 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
             f"kya aapko unki Nissan {self.call_state.model} ke baare mein information है? "
             f"Agar pata है, तो क्या आप उनकी तरफ़ से car service book करवाने में comfortable हैं?"
         )
-        await context.session.say(question, allow_interruptions=True)
+        await agent_speak(context.session, question, allow_interruptions=True)
 
         return {
             "status": "family_member_identified",
@@ -1327,7 +1350,8 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         """
         logger.info("[WelcomeTask] Family member refused - ending call politely")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Ok, कोई problem नहीं। Thank you for your time, have a great day ahead.",
             allow_interruptions=False
         )
@@ -1351,7 +1375,8 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         """
         logger.info("[WelcomeTask] Wrong number - ending call")
 
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Ok, माफ़ी चाहती हूँ। Thank you for your time, have a great day ahead.",
             allow_interruptions=False
         )
@@ -1375,7 +1400,7 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
@@ -1383,7 +1408,7 @@ class WelcomeTask(GlobalNodeTask[IdentityResult]):
 
         # Re-ask the identity question
         reask_question = f"तो, क्या मेरी बात {self.call_state.first_name} जी से हो रही है?"
-        await context.session.say(reask_question)
+        await agent_speak(context.session, reask_question)
 
         return {
             "status": "question_answered",
@@ -1414,7 +1439,8 @@ class VerifyDetailsTask(GlobalNodeTask[DetailsResult]):
         self.call_state.current_task_id = "VerifyDetailsTask"
         # Format digits for speech
         digits_spoken = " ".join(list(self.call_state.last_four_digits))
-        await self.session.say(
+        await agent_speak(
+            self.session,
             f"क्या आप जल्दी से confirm कर देंगे कि आपकी निसान {self.call_state.model} के "
             f"registration number के last four digits {digits_spoken} ही हैं?"
         )
@@ -1450,7 +1476,7 @@ class VerifyDetailsTask(GlobalNodeTask[DetailsResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
@@ -1458,7 +1484,8 @@ class VerifyDetailsTask(GlobalNodeTask[DetailsResult]):
 
         # Re-ask the verification question
         digits_spoken = " ".join(list(self.call_state.last_four_digits))
-        await context.session.say(
+        await agent_speak(
+            context.session,
             f"तो, क्या आप confirm कर सकते हैं कि आपकी निसान {self.call_state.model} के "
             f"registration number के last four digits {digits_spoken} हैं?"
         )
@@ -1492,7 +1519,8 @@ class VerifyLastServiceTask(GlobalNodeTask[LastServiceResult]):
         """Ask for last service date."""
         # Track current task for global nodes
         self.call_state.current_task_id = "VerifyLastServiceTask"
-        await self.session.say(
+        await agent_speak(
+            self.session,
             "क्या आप please मुझे अपनी last service की date या month बता सकते हैं? "
             "इससे हमें आपकी car के maintenance का रिकॉर्ड रखने और आपको best service provide करने में मदद मिलेगी।"
         )
@@ -1512,14 +1540,15 @@ class VerifyLastServiceTask(GlobalNodeTask[LastServiceResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
             )
 
         # Re-ask the last service question
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "तो, क्या आप please मुझे अपनी last service की date या month बता सकते हैं?"
         )
 
@@ -1556,7 +1585,8 @@ class CollectKmReadingTask(GlobalNodeTask[KmReadingResult]):
         """Ask for km reading."""
         # Track current task for global nodes
         self.call_state.current_task_id = "CollectKmReadingTask"
-        await self.session.say(
+        await agent_speak(
+            self.session,
             f"क्या आप कृपया अपनी निसान {self.call_state.model} की current kilometer reading बता सकते हैं? "
             "Approximate value भी चलेगी।"
         )
@@ -1576,14 +1606,15 @@ class CollectKmReadingTask(GlobalNodeTask[KmReadingResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
             )
 
         # Re-ask the km reading question
-        await context.session.say(
+        await agent_speak(
+            context.session,
             f"तो, आपकी निसान {self.call_state.model} की current kilometer reading क्या है? "
             "Approximate value भी चलेगी।"
         )
@@ -1605,21 +1636,21 @@ class CollectConcernsTask(GlobalNodeTask[ConcernsResult]):
         """Ask about concerns - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "CollectConcernsTask"
-        # Play pre-generated audio (falls back to TTS if file not found)
-        if static_audio_player:
-            await static_audio_player.play_task_entry("CollectConcernsTask", self.session)
-        else:
-            await self.session.say(
-                "क्या आपको अपनी निसान से कोई दिक्कत महसूस हुई है—जैसे आवाज़, AC कूलिंग, "
-                "Mileage कम होना या कुछ और जो हम Servicing के time चेक करें?"
-            )
+        # Use unified speak helper (static audio → streaming cache → standard TTS)
+        await agent_speak(
+            self.session,
+            "क्या आपको अपनी निसान से कोई दिक्कत महसूस हुई है—जैसे आवाज़, AC कूलिंग, "
+            "Mileage कम होना या कुछ और जो हम Servicing के time चेक करें?",
+            task_name="CollectConcernsTask"
+        )
 
     @function_tool
     async def record_concerns(self, context: RunContext, concerns: list[str]) -> None:
         """Record the customer's concerns."""
         self._concerns = concerns
         self.call_state.customer_concerns = concerns
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "Thank you for sharing that. मैं यह सुनिश्चित करूंगी कि हमारे technicians "
             "इन points पर Servicing के time विशेष ध्यान दें।"
         )
@@ -1641,7 +1672,7 @@ class CollectConcernsTask(GlobalNodeTask[ConcernsResult]):
 
         if kb_result["found"]:
             # Found answer in knowledge base
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             # Not in knowledge base - generate answer using LLM
             await context.session.generate_reply(
@@ -1649,7 +1680,8 @@ class CollectConcernsTask(GlobalNodeTask[ConcernsResult]):
             )
 
         # Re-ask original question (hook back)
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "क्या आपको अपनी निसान से कोई दिक्कत महसूस हुई है—जैसे आवाज़, AC कूलिंग, "
             "Mileage कम होना या कुछ और जो हम Servicing के time चेक करें?"
         )
@@ -1683,14 +1715,13 @@ class SelectServiceCenterTask(GlobalNodeTask[ServiceCenterResult]):
         """Ask for service center preference - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "SelectServiceCenterTask"
-        # Play pre-generated audio (falls back to TTS if file not found)
-        if static_audio_player:
-            await static_audio_player.play_task_entry("SelectServiceCenterTask", self.session)
-        else:
-            await self.session.say(
-                "आपके area में हमारे दो authorized service centers हैं — एक राम मंदिर में और "
-                "दूसरा नवी मुंबई में. Aapke liye kaunsa center ज़्यादा convenient रहेगा?"
-            )
+        # Use unified speak helper (static audio → streaming cache → standard TTS)
+        await agent_speak(
+            self.session,
+            "आपके area में हमारे दो authorized service centers हैं — एक राम मंदिर में और "
+            "दूसरा नवी मुंबई में. Aapke liye kaunsa center ज़्यादा convenient रहेगा?",
+            task_name="SelectServiceCenterTask"
+        )
 
     @function_tool
     async def select_ram_mandir(self, context: RunContext) -> None:
@@ -1716,14 +1747,15 @@ class SelectServiceCenterTask(GlobalNodeTask[ServiceCenterResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
             )
 
         # Re-ask the service center question
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "तो, आपके लिए कौनसा center convenient रहेगा — राम मंदिर या नवी मुंबई?"
         )
 
@@ -1758,14 +1790,13 @@ class SelectServiceTypeTask(GlobalNodeTask[ServiceTypeResult]):
         """Offer service type options - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "SelectServiceTypeTask"
-        # Play pre-generated audio (falls back to TTS if file not found)
-        if static_audio_player:
-            await static_audio_player.play_task_entry("SelectServiceTypeTask", self.session)
-        else:
-            await self.session.say(
-                "हम pick-up और drop service भी देते हैं। आप उसे लेना चाहेंगे या "
-                "खुद service centre आएँगे?"
-            )
+        # Use unified speak helper (static audio → streaming cache → standard TTS)
+        await agent_speak(
+            self.session,
+            "हम pick-up और drop service भी देते हैं। आप उसे लेना चाहेंगे या "
+            "खुद service centre आएँगे?",
+            task_name="SelectServiceTypeTask"
+        )
 
     @function_tool
     async def choose_pickup(self, context: RunContext) -> None:
@@ -1785,14 +1816,15 @@ class SelectServiceTypeTask(GlobalNodeTask[ServiceTypeResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
             )
 
         # Re-ask the service type question
-        await context.session.say(
+        await agent_speak(
+            context.session,
             "तो, आप pick-up और drop service लेना चाहेंगे या खुद service centre आएँगे?"
         )
 
@@ -1815,14 +1847,13 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
         """Ask for pickup date and time - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "BookPickupTask"
-        # Play pre-generated audio (falls back to TTS if file not found)
-        if static_audio_player:
-            await static_audio_player.play_task_entry("BookPickupTask", self.session)
-        else:
-            await self.session.say(
-                "Aap Vehicle pick-up के लिए कौन सी date और time आपके लिए सबसे convenient होगा? "
-                "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।"
-            )
+        # Use unified speak helper (static audio → streaming cache → standard TTS)
+        await agent_speak(
+            self.session,
+            "Aap Vehicle pick-up के लिए कौन सी date और time आपके लिए सबसे convenient होगा? "
+            "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।",
+            task_name="BookPickupTask"
+        )
 
     @function_tool
     async def validate_appointment(self, context: RunContext, user_input: str) -> None:
@@ -1838,7 +1869,8 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
             self._date = result["date"]
             self._time = result["time"]
 
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 f"Perfect! {self._date} को {self._time} बजे noted. "
                 "अब कृपया अपना pickup address बता दीजिए - building name और locality दोनों chahiye."
             )
@@ -1846,10 +1878,11 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
             # Invalid - explain why and ask again
             # Use Hindi error message with fallback to prevent None being passed to TTS
             error_msg = result.get("error_message_hi") or "कृपया एक valid date और time बताइए।"
-            await context.session.say(error_msg)
+            await agent_speak(context.session, error_msg)
 
             # Re-ask for valid date/time
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "कृपया कोई और date और time बताइए। Remember, हमारा timing Monday से Saturday, "
                 "सुबह 9:30 से शाम 6:30 तक है।"
             )
@@ -1859,13 +1892,14 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
         """Record pickup address and complete booking."""
         if not self._date or not self._time:
             # Safety check - shouldn't happen
-            await context.session.say("पहले date और time confirm करें।")
+            await agent_speak(context.session, "पहले date और time confirm करें।")
             return
 
         self._address = address
 
         # Confirm and complete
-        await context.session.say(
+        await agent_speak(
+            context.session,
             f"Great! आपका pick-up {self._date} को {self._time} पर confirm हो चुका है। "
             "हमारे service advisor काम शुरू करने से पहले सब कुछ review करेंगे। "
             "आपको एक clear estimate और timely updates मिलते रहेंगे।"
@@ -1881,7 +1915,7 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
@@ -1889,12 +1923,14 @@ class BookPickupTask(GlobalNodeTask[AppointmentResult]):
 
         # Re-ask based on what we still need
         if not self._date or not self._time:
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "तो, आपको pick-up के लिए कौन सा date और time suit करेगा?"
             )
             return "Re-asked pickup date/time question. Wait for user's response."
         elif not self._address:
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "आपका pick-up address क्या होगा?"
             )
             return "Re-asked pickup address question. Wait for user's response."
@@ -1917,14 +1953,13 @@ class BookVisitTask(GlobalNodeTask[AppointmentResult]):
         """Ask for visit date and time - uses pre-generated audio if available."""
         # Track current task for global nodes
         self.call_state.current_task_id = "BookVisitTask"
-        # Play pre-generated audio (falls back to TTS if file not found)
-        if static_audio_player:
-            await static_audio_player.play_task_entry("BookVisitTask", self.session)
-        else:
-            await self.session.say(
-                "Aapke visit के लिए जो exact date और time आपके लिए सबसे convenient हो, कृपया बता दीजिए। "
-                "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।"
-            )
+        # Use unified speak helper (static audio → streaming cache → standard TTS)
+        await agent_speak(
+            self.session,
+            "Aapke visit के लिए जो exact date और time आपके लिए सबसे convenient हो, कृपया बता दीजिए। "
+            "हमारा timing Monday से Saturday, सुबह 9:30 से शाम 6:30 तक है।",
+            task_name="BookVisitTask"
+        )
 
     @function_tool
     async def validate_appointment(self, context: RunContext, user_input: str) -> None:
@@ -1940,7 +1975,8 @@ class BookVisitTask(GlobalNodeTask[AppointmentResult]):
             self._date = result["date"]
             self._time = result["time"]
 
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 f"Excellent! आपका appointment {self._date} को {self._time} पर confirm है। "
                 "हमारे service advisor आपको personally greet करेंगे और काम शुरू करने से पहले "
                 "सब कुछ review करेंगे। आपको एक clear estimate और timely updates मिलते रहेंगे। "
@@ -1955,10 +1991,11 @@ class BookVisitTask(GlobalNodeTask[AppointmentResult]):
             # Invalid - explain why and ask again
             # Use Hindi error message with fallback to prevent None being passed to TTS
             error_msg = result.get("error_message_hi") or "कृपया एक valid date और time बताइए।"
-            await context.session.say(error_msg)
+            await agent_speak(context.session, error_msg)
 
             # Re-ask for valid date/time
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "कृपया कोई और date और time बताइए। Remember, हमारा timing Monday से Saturday, "
                 "सुबह 9:30 से शाम 6:30 तक है।"
             )
@@ -1969,7 +2006,7 @@ class BookVisitTask(GlobalNodeTask[AppointmentResult]):
         kb_result = await kb_lookup(context, question, self.call_state.user_language)
 
         if kb_result["found"]:
-            await context.session.say(kb_result["answer"])
+            await agent_speak(context.session, kb_result["answer"])
         else:
             await context.session.generate_reply(
                 instructions=f"Answer this question briefly: {question}"
@@ -1977,7 +2014,8 @@ class BookVisitTask(GlobalNodeTask[AppointmentResult]):
 
         # Re-ask the visit date/time question
         if not self._date or not self._time:
-            await context.session.say(
+            await agent_speak(
+                context.session,
                 "तो, आपको service centre visit के लिए कौन सा date और time suit करेगा?"
             )
             return "Re-asked visit date/time question. Wait for user's response."
@@ -2123,7 +2161,8 @@ class NissanServiceAgent(Agent):
             logger.info(f"Visit scheduled: {visit_result.date} at {visit_result.time}")
 
         # Final thank you and end call
-        await self.session.say(
+        await agent_speak(
+            self.session,
             f"{self.call_state.first_name} ji, निसान choose karne ke liye thank you. "
             "Aap hamari निसान family ka important hissa hain, aur hum aapki car ko best care "
             "dene के लिए excited hain।"
@@ -2225,15 +2264,25 @@ class StaticAudioPlayer:
             with wave.open(str(audio_path), 'rb') as wav_file:
                 num_channels = wav_file.getnchannels()
                 sample_rate = wav_file.getframerate()
+                sample_width = wav_file.getsampwidth()
+                # Read all available frames (ignore possibly incorrect nframes in header)
                 frames_data = wav_file.readframes(wav_file.getnframes())
-                total_frames = wav_file.getnframes()
+
+            # Calculate actual frame count from data size, not header
+            # This fixes WAV files with incorrect nframes (e.g., from streaming TTS)
+            actual_frames = len(frames_data) // (num_channels * sample_width)
+
+            if actual_frames == 0:
+                logger.warning(f"⚠️ WAV file {audio_path} has no audio data")
+                return None
 
             audio_frame = rtc.AudioFrame(
                 data=frames_data,
                 sample_rate=sample_rate,
                 num_channels=num_channels,
-                samples_per_channel=total_frames,
+                samples_per_channel=actual_frames,
             )
+            logger.debug(f"Loaded WAV: {audio_path.name}, {actual_frames} frames, {sample_rate}Hz, {num_channels}ch")
             return audio_frame
         except Exception as e:
             logger.warning(f"⚠️ Failed to load WAV file {audio_path}: {e}")
@@ -2306,6 +2355,176 @@ class StaticAudioPlayer:
 
 # Global static audio player instance (initialized in entrypoint)
 static_audio_player: StaticAudioPlayer | None = None
+
+
+# ============================================================================
+# STREAMING TTS HELPERS
+# ============================================================================
+
+
+async def say_with_streaming_cache(
+    session: AgentSession,
+    text: str,
+    use_cache: bool = True
+) -> bool:
+    """
+    Speak text using streaming TTS with chunk-level caching.
+
+    This provides lower latency than standard TTS by:
+    1. Breaking text into semantic chunks
+    2. Checking cache for each chunk
+    3. Using Cartesia continuations for prosody
+
+    Args:
+        session: The AgentSession to speak through
+        text: Text to speak
+        use_cache: Whether to use caching (default: True)
+
+    Returns:
+        True if successful, False if fallback to standard TTS was used
+    """
+    global streaming_tts_engine
+
+    if not streaming_tts_engine or not use_cache:
+        # Fallback to standard TTS
+        await session.say(text)
+        return False
+
+    try:
+        audio_frames = []
+
+        async for segment in streaming_tts_engine.synthesize_text(text):
+            if segment.audio_data:
+                frame = rtc.AudioFrame(
+                    data=segment.audio_data,
+                    sample_rate=segment.sample_rate,
+                    num_channels=segment.num_channels,
+                    samples_per_channel=len(segment.audio_data) // 2
+                )
+                audio_frames.append(frame)
+
+        if audio_frames:
+            async def audio_generator():
+                for frame in audio_frames:
+                    yield frame
+
+            await session.say(text, audio=audio_generator())
+            return True
+        else:
+            # No audio generated, fallback
+            await session.say(text)
+            return False
+
+    except Exception as e:
+        logger.warning(f"Streaming TTS error, falling back to standard: {e}")
+        await session.say(text)
+        return False
+
+
+async def preload_common_phrases(phrases: List[str]):
+    """
+    Pre-generate and cache audio for common phrases.
+
+    Call this during initialization to warm up the cache
+    with frequently used responses.
+
+    Args:
+        phrases: List of text phrases to pre-generate
+    """
+    global streaming_tts_engine
+
+    if not streaming_tts_engine:
+        logger.warning("Streaming TTS engine not initialized, skipping preload")
+        return
+
+    logger.info(f"Preloading {len(phrases)} common phrases...")
+
+    for phrase in phrases:
+        try:
+            # Generate and cache (result is discarded, but cache is populated)
+            async for _ in streaming_tts_engine.synthesize_text(phrase):
+                pass
+            logger.debug(f"Preloaded: {phrase[:50]}...")
+        except Exception as e:
+            logger.warning(f"Failed to preload phrase: {e}")
+
+    logger.info("Phrase preloading complete")
+
+
+async def agent_speak(
+    session: AgentSession,
+    text: str,
+    task_name: str | None = None,
+    allow_interruptions: bool = True,
+    use_streaming_cache: bool = True
+) -> None:
+    """
+    Unified speaking helper that uses the best available TTS method.
+
+    Priority order:
+    1. Static audio (for task entry prompts with pre-generated audio)
+    2. Streaming TTS cache (for dynamic text with chunk-level caching)
+    3. Standard TTS (fallback)
+
+    Args:
+        session: The AgentSession to speak through
+        text: Text to speak
+        task_name: Optional task name to check for static audio (e.g., "CollectConcernsTask")
+        allow_interruptions: Whether the user can interrupt (default: True)
+        use_streaming_cache: Whether to try streaming cache before standard TTS (default: True)
+    """
+    global static_audio_player, streaming_tts_engine
+
+    # 1. Try static audio first (for task entry prompts)
+    # COMMENTED OUT FOR TESTING STREAMING CACHE
+    # if task_name and static_audio_player:
+    #     played = await static_audio_player.play_task_entry(task_name, session)
+    #     if played:
+    #         logger.debug(f"[agent_speak] Used static audio for {task_name}")
+    #         return
+
+    # 2. Try streaming TTS cache (for dynamic text)
+    logger.debug(f"[agent_speak] use_streaming_cache={use_streaming_cache}, engine={streaming_tts_engine is not None}")
+    if use_streaming_cache and streaming_tts_engine:
+        logger.info(f"[agent_speak] Using streaming TTS for: {text[:50]}...")
+        try:
+            audio_frames = []
+            cache_hits = 0
+            cache_misses = 0
+
+            async for segment in streaming_tts_engine.synthesize_text(text):
+                if segment.audio_data:
+                    frame = rtc.AudioFrame(
+                        data=segment.audio_data,
+                        sample_rate=segment.sample_rate,
+                        num_channels=segment.num_channels,
+                        samples_per_channel=len(segment.audio_data) // (segment.num_channels * 2)
+                    )
+                    audio_frames.append(frame)
+                    if segment.is_cached:
+                        cache_hits += 1
+                    else:
+                        cache_misses += 1
+
+            logger.info(f"[agent_speak] Got {len(audio_frames)} audio frames, hits={cache_hits}, misses={cache_misses}")
+
+            if audio_frames:
+                async def audio_generator():
+                    for frame in audio_frames:
+                        yield frame
+
+                await session.say(text, audio=audio_generator(), allow_interruptions=allow_interruptions)
+                logger.info(f"[agent_speak] Streaming cache: {cache_hits} hits, {cache_misses} misses")
+                return
+            else:
+                logger.warning(f"[agent_speak] No audio frames generated, falling back to standard TTS")
+
+        except Exception as e:
+            logger.warning(f"[agent_speak] Streaming TTS error: {e}, falling back to standard")
+
+    # 3. Fallback to standard TTS
+    logger.info(f"[agent_speak] Using standard TTS for: {text[:50]}...")
+    await session.say(text, allow_interruptions=allow_interruptions)
 
 
 # ============================================================================
@@ -2388,6 +2607,24 @@ async def entrypoint(ctx: JobContext):
     # Initialize static audio player for pre-generated task entry prompts
     global static_audio_player
     static_audio_player = StaticAudioPlayer()
+
+    # Initialize streaming TTS engine with chunk-level caching
+    global streaming_tts_engine
+    cartesia_voice_id = "f5ae692c-3512-43c4-9fcd-79e75bd2100c"
+    cartesia_api_key = os.getenv("CARTESIA_API_KEY")
+
+    if cartesia_api_key:
+        streaming_tts_engine = StreamingTTSEngine(
+            voice_id=cartesia_voice_id,
+            api_key=cartesia_api_key,
+            language="hi",
+            enable_cache=True,
+            cache_dir="streaming-audio-cache"
+        )
+        logger.info("Streaming TTS engine initialized with chunk-level caching")
+    else:
+        logger.warning("CARTESIA_API_KEY not set - streaming TTS caching disabled")
+        streaming_tts_engine = None
 
     # Initialize call state
     # TODO: Load from dispatch metadata
@@ -2501,10 +2738,21 @@ async def entrypoint(ctx: JobContext):
         )
     )
 
-    # Shutdown callback to print latency report and static audio stats
+    # Shutdown callback to print latency report and audio stats
     async def on_shutdown():
-        """Print latency report and static audio stats when session ends."""
+        """Print latency report and audio stats when session ends."""
         logger.info("Session ending - printing latency report")
+
+        # Close streaming TTS engine first to cancel pending tasks
+        if streaming_tts_engine:
+            try:
+                await streaming_tts_engine.close()
+            except Exception as e:
+                logger.warning(f"Error closing streaming TTS engine: {e}")
+
+            tts_stats = streaming_tts_engine.get_stats()
+            logger.info(f"📊 Streaming TTS Stats: {tts_stats}")
+
         latency_tracker.print_report(room_name)
 
         # Log static audio playback statistics

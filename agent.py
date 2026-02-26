@@ -216,6 +216,7 @@ class ComponentLatencyTracker:
         self._llm_input_time = None
         self._llm_output_time = None
         self._tts_start_time = None
+        self._turn_count = 0
 
         # Accumulate metrics
         self.stt_latencies = []
@@ -223,54 +224,69 @@ class ComponentLatencyTracker:
         self.tts_latencies = []
         self.total_latencies = []
 
+        # Track all events for debugging
+        self._events = []
+
     async def mark_user_stopped_speaking(self):
         """User stopped speaking - start STT timer."""
         async with self._lock:
             self._user_stopped_time = time.time()
+            self._events.append(("user_stopped", self._user_stopped_time))
+            logger.info("⏱️ [LATENCY] User stopped speaking - STT timer started")
 
     async def mark_user_transcript_received(self, text: str):
         """User transcript received - calculate STT latency."""
         async with self._lock:
             self._user_transcript_time = time.time()
+            self._events.append(("transcript_received", self._user_transcript_time))
 
             # Calculate STT latency
             if self._user_stopped_time:
                 stt_latency = (self._user_transcript_time - self._user_stopped_time) * 1000
                 self.stt_latencies.append(stt_latency)
-                logger.info(f"⏱️ STT: {stt_latency:.0f}ms | \"{text[:60]}...\"")
+                logger.info(f"⏱️ [LATENCY] STT: {stt_latency:.0f}ms | \"{text[:50]}...\"")
+            else:
+                logger.info(f"⏱️ [LATENCY] Transcript received but no user_stopped_time set")
 
     async def mark_llm_input(self):
         """LLM input sent - start LLM timer."""
         async with self._lock:
-            if self._llm_input_time is None:  # Only set if not already set
-                self._llm_input_time = time.time()
+            self._llm_input_time = time.time()
+            self._events.append(("llm_input", self._llm_input_time))
+            logger.info("⏱️ [LATENCY] LLM input - timer started")
 
     async def mark_llm_output(self, text: str):
         """LLM output received - calculate LLM latency."""
         async with self._lock:
             self._llm_output_time = time.time()
+            self._events.append(("llm_output", self._llm_output_time))
 
             # Calculate LLM latency - use llm_input_time if available, otherwise fall back to transcript_time
             if self._llm_input_time:
                 llm_latency = (self._llm_output_time - self._llm_input_time) * 1000
                 self.llm_latencies.append(llm_latency)
-                logger.info(f"⏱️ LLM: {llm_latency:.0f}ms | \"{text[:60]}...\"")
+                logger.info(f"⏱️ [LATENCY] LLM: {llm_latency:.0f}ms | \"{text[:50]}...\"")
                 # Reset for next turn
                 self._llm_input_time = None
             elif self._user_transcript_time:
                 llm_latency = (self._llm_output_time - self._user_transcript_time) * 1000
                 self.llm_latencies.append(llm_latency)
-                logger.info(f"⏱️ LLM: {llm_latency:.0f}ms | \"{text[:60]}...\"")
+                logger.info(f"⏱️ [LATENCY] LLM (from transcript): {llm_latency:.0f}ms | \"{text[:50]}...\"")
+            else:
+                logger.info(f"⏱️ [LATENCY] LLM output received but no input time set")
 
     async def mark_tts_start(self, text: str):
         """TTS started - calculate TTS latency and total latency."""
         async with self._lock:
             self._tts_start_time = time.time()
+            self._events.append(("tts_start", self._tts_start_time))
+            self._turn_count += 1
 
             # Calculate TTS latency
             if self._llm_output_time:
                 tts_latency = (self._tts_start_time - self._llm_output_time) * 1000
                 self.tts_latencies.append(tts_latency)
+                logger.info(f"⏱️ [LATENCY] TTS: {tts_latency:.0f}ms")
 
                 # Calculate total latency (user stopped speaking → agent starts speaking)
                 if self._user_stopped_time:
@@ -280,20 +296,36 @@ class ComponentLatencyTracker:
                     # Log comprehensive breakdown in one line
                     stt = self.stt_latencies[-1] if self.stt_latencies else 0
                     llm = self.llm_latencies[-1] if self.llm_latencies else 0
-                    logger.info(f"📊 Turn: STT={stt:.0f}ms + LLM={llm:.0f}ms + TTS={tts_latency:.0f}ms = {total_latency:.0f}ms")
+                    logger.info(f"📊 [TURN {self._turn_count}] STT={stt:.0f}ms + LLM={llm:.0f}ms + TTS={tts_latency:.0f}ms = {total_latency:.0f}ms")
+
+                    # Reset timing markers for next turn
+                    self._user_stopped_time = None
+                    self._user_transcript_time = None
+                else:
+                    logger.info(f"⏱️ [LATENCY] TTS started but no user_stopped_time (greeting or interrupt)")
+            else:
+                logger.info(f"⏱️ [LATENCY] TTS started but no LLM output time (manual say)")
 
     def get_stats(self) -> dict:
         """Get average latency statistics."""
         def avg(lst):
             return sum(lst) / len(lst) if lst else 0
 
-        return {
+        stats = {
             "avg_stt_ms": round(avg(self.stt_latencies), 1),
             "avg_llm_ms": round(avg(self.llm_latencies), 1),
             "avg_tts_ms": round(avg(self.tts_latencies), 1),
             "avg_total_ms": round(avg(self.total_latencies), 1),
-            "turns": len(self.total_latencies)
+            "turns": len(self.total_latencies),
+            "stt_samples": len(self.stt_latencies),
+            "llm_samples": len(self.llm_latencies),
+            "tts_samples": len(self.tts_latencies),
         }
+
+        # Log detailed stats for debugging
+        logger.info(f"📊 [LATENCY] Final stats: {stats}")
+
+        return stats
 
 # ===================================================================
 #  Transcript Logger (for debugging)
@@ -1925,12 +1957,14 @@ async def entrypoint(job_ctx: JobContext):
     room_name = job_ctx.room.name
 
     # Setup Langfuse tracing if configured (with room metadata)
-    trace_provider = setup_langfuse(
-        metadata={
-            "langfuse.session.id": room_name,
-            "room.name": room_name,
-        }
-    )
+    # DISABLED: OpenTelemetry/Langfuse tracing causing 404 errors
+    # trace_provider = setup_langfuse(
+    #     metadata={
+    #         "langfuse.session.id": room_name,
+    #         "room.name": room_name,
+    #     }
+    # )
+    trace_provider = None  # Disabled
 
     # Initialize recording
     recording_manager = RecordingManager()
@@ -2153,7 +2187,7 @@ async def entrypoint(job_ctx: JobContext):
     denoising_vad = DenoisingVAD(_base_silero_vad)
 
     # === Create TTS with caching ===
-    voice_id = "56e35e2d-6eb6-4226-ab8b-9776515a7094"
+    voice_id = "cd9231e9-1d38-4635-9189-974cb8475509"
     tts_language = "hi"
     tts_speed = 1.15
 
@@ -2242,7 +2276,7 @@ async def entrypoint(job_ctx: JobContext):
         min_interruption_duration=1.2,
     )
 
-    # Set session reference BEFORE starting
+    # Set session reference BEFORE stalk projectrting
     agent._session = session
     # === Create SIP Participant (if real call) ===
     participant_joined_flag = False
@@ -2361,6 +2395,26 @@ async def entrypoint(job_ctx: JobContext):
                 logger.info(
                     f"Session shutting down for room {room_name}, duration: {duration}ms"
                 )
+
+                # === LATENCY REPORT ===
+                try:
+                    latency_stats = latency_tracker.get_stats()
+                    logger.info("=" * 60)
+                    logger.info("📊 CALL LATENCY REPORT")
+                    logger.info("=" * 60)
+                    logger.info(f"   Room: {room_name}")
+                    logger.info(f"   Duration: {duration}ms ({duration/1000:.1f}s)")
+                    logger.info(f"   Complete Turns: {latency_stats.get('turns', 0)}")
+                    logger.info("-" * 60)
+                    logger.info(f"   STT Latency:   Avg={latency_stats.get('avg_stt_ms', 0):.0f}ms (samples: {latency_stats.get('stt_samples', 0)})")
+                    logger.info(f"   LLM Latency:   Avg={latency_stats.get('avg_llm_ms', 0):.0f}ms (samples: {latency_stats.get('llm_samples', 0)})")
+                    logger.info(f"   TTS Latency:   Avg={latency_stats.get('avg_tts_ms', 0):.0f}ms (samples: {latency_stats.get('tts_samples', 0)})")
+                    logger.info(f"   Total Latency: Avg={latency_stats.get('avg_total_ms', 0):.0f}ms (user→agent)")
+                    logger.info("=" * 60)
+                    if latency_stats.get('turns', 0) == 0:
+                        logger.info("   ⚠️ No complete turns recorded. Check event handlers.")
+                except Exception as latency_err:
+                    logger.warning(f"⚠️ Failed to generate latency report: {latency_err}")
 
                 # Get recording URL safely
                 s3_url = None
@@ -2591,7 +2645,7 @@ async def entrypoint(job_ctx: JobContext):
         try:
             if hasattr(event, 'text') and event.text:
                 user_input = event.text.strip()
-                logger.info(f"👤 USER: \"{user_input}\"")
+                # logger.info(f"👤 USER: \"{user_input}\"")
                 asyncio.create_task(transcript_logger.log_user_transcript(user_input))
                 asyncio.create_task(latency_tracker.mark_user_transcript_received(user_input))
                 # Ensure LLM is triggered after user input
@@ -2624,7 +2678,7 @@ async def entrypoint(job_ctx: JobContext):
         try:
             if hasattr(event, 'text') and event.text:
                 user_input = event.text.strip()
-                logger.debug(f"STT transcription: \"{user_input[:60]}...\"")
+                # logger.debug(f"STT transcription: \"{user_input[:60]}...\"")
                 # Also log to transcript if not already logged
                 asyncio.create_task(transcript_logger.log_user_transcript(user_input))
         except Exception as e:
@@ -2635,7 +2689,7 @@ async def entrypoint(job_ctx: JobContext):
         """Handle when agent starts speaking (TTS input)."""
         try:
             if hasattr(event, 'text') and event.text:
-                logger.info(f"🤖 AGENT: \"{event.text}\"")
+                # logger.info(f"🤖 AGENT: \"{event.text}\"")
                 asyncio.create_task(transcript_logger.log_agent_speech_start(event.text))
                 asyncio.create_task(latency_tracker.mark_tts_start(event.text))
         except Exception as e:
@@ -2673,7 +2727,7 @@ async def entrypoint(job_ctx: JobContext):
         """Handle when LLM finishes generating response."""
         try:
             if hasattr(event, 'text') and event.text:
-                logger.debug(f"LLM response: \"{event.text[:60]}...\"")
+                # logger.debug(f"LLM response: \"{event.text[:60]}...\"")
                 asyncio.create_task(transcript_logger.log_llm_output(event.text))
                 asyncio.create_task(latency_tracker.mark_llm_output(event.text))
         except Exception as e:
@@ -2701,7 +2755,7 @@ async def entrypoint(job_ctx: JobContext):
 
                 # If this is a user message, it means LLM will be called next
                 if role == 'user':
-                    logger.debug(f"📝 User message → LLM: \"{content[:60]}...\"")
+                    # logger.debug(f"📝 User message → LLM: \"{content[:60]}...\"")
                     # Mark LLM input time when user message is added (this is the most accurate timing)
                     asyncio.create_task(latency_tracker.mark_llm_input())
         except Exception as e:
@@ -2892,3 +2946,6 @@ if __name__ == "__main__":
             shutdown_process_timeout=120.0,  # Increase from default 60s to allow shutdown callbacks to complete
         )
     )
+
+
+# Update: Calls between the llm and agent are now being stored in the db. Will push this in production with the help of hitesh in a while.
